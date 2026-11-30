@@ -64,6 +64,8 @@ class WarehouseEvaluator(Node):
         self.started = False
         self.finished = False
         self.start_time = None
+        self.finish_time = None
+        self.final_score = None
         self.robot_xy = None
         self.target_station = None
         self.arrived = False
@@ -96,7 +98,10 @@ class WarehouseEvaluator(Node):
         return {task['id']: task for task in self.current_tasks()}
 
     def elapsed(self):
-        return max(0.0, time.monotonic() - self.start_time) if self.start_time is not None else 0.0
+        if self.start_time is None:
+            return 0.0
+        end = self.finish_time if self.finish_time is not None else time.monotonic()
+        return max(0.0, end - self.start_time)
 
     def _publish_json(self, publisher, payload):
         msg = String()
@@ -174,9 +179,13 @@ class WarehouseEvaluator(Node):
         return response
 
     def get_score_cb(self, request, response):
-        self.publish_score()
+        if self.final_score is not None:
+            score = self.final_score
+        else:
+            self.publish_score()
+            score = self.calculate_score()
         response.success = True
-        response.message = json.dumps(self.calculate_score(), ensure_ascii=False)
+        response.message = json.dumps(score, ensure_ascii=False)
         return response
 
     def model_states_cb(self, msg):
@@ -408,8 +417,10 @@ class WarehouseEvaluator(Node):
         if self.finished:
             return
         self.finished = True
+        self.finish_time = time.monotonic()
         score = self.calculate_score()
         score['finish_reason'] = reason
+        self.final_score = score
         self.last_score = score
         self._publish_json(self.score_pub, score)
         self.publish_event({'event': 'FINISHED', 'reason': reason, 'score': score})
