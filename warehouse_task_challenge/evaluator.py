@@ -310,6 +310,12 @@ class WarehouseEvaluator(Node):
             return 0.0
         return max(0.0, min(1.0, optimum / actual))
 
+    def _distance_to_station(self, station):
+        if self.robot_xy is None or station not in self.stations:
+            return float('inf')
+        s = self.stations[station]
+        return math.hypot(self.robot_xy[0] - s['x'], self.robot_xy[1] - s['y'])
+
     def handle_complete(self, task_id):
         table = self.task_by_id()
         if task_id not in table:
@@ -323,8 +329,12 @@ class WarehouseEvaluator(Node):
         if missing:
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'dependencies_not_completed', 'missing': missing})
             return
-        if self.target_station != task['station'] or not self.arrived:
-            self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'robot_not_at_task_station', 'required_station': task['station'], 'current_target': self.target_station})
+        if task['station'] in self.blocked_stations:
+            self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'station_blocked', 'station': task['station']})
+            return
+        distance = self._distance_to_station(task['station'])
+        if self.target_station != task['station'] or not self.arrived or distance > self.arrival_tolerance:
+            self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'robot_not_at_task_station', 'required_station': task['station'], 'current_target': self.target_station, 'distance_m': None if not math.isfinite(distance) else round(distance, 3), 'tolerance_m': self.arrival_tolerance})
             return
         if task['type'] == 'PICK':
             self.carried_items.add(task['item'])
@@ -337,6 +347,9 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'unsupported_task_type'})
             return
         self.completed.add(task_id)
+        # Uma conclusão válida exige uma nova navegação/chegada para a próxima tarefa.
+        self.arrived = False
+        self.target_station = None
         self.publish_event({'event': 'TASK_COMPLETED', 'task_id': task_id, 'type': task['type'],
                             'station': task['station'], 'item': task['item']})
         self.publish_mission('TASK_COMPLETED')
@@ -365,6 +378,12 @@ class WarehouseEvaluator(Node):
             if dist <= self.arrival_tolerance:
                 self.arrived = True
                 self.publish_event({'event': 'ARRIVED', 'station': self.target_station, 'distance_m': round(dist, 3)})
+        elif self.arrived and self.robot_xy is not None and self.target_station:
+            station = self.stations[self.target_station]
+            dist = math.hypot(self.robot_xy[0] - station['x'], self.robot_xy[1] - station['y'])
+            if dist > self.arrival_tolerance:
+                self.arrived = False
+                self.publish_event({'event': 'DEPARTED', 'station': self.target_station, 'distance_m': round(dist, 3)})
         elapsed = self.elapsed()
         if not self.dynamic_sent and elapsed >= self.dynamic_event_delay_sec:
             self.trigger_dynamic_event()
