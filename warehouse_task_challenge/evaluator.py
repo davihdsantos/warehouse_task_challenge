@@ -76,8 +76,12 @@ class WarehouseEvaluator(Node):
         self.initial_plan_valid = False
         self.initial_plan_points = 0.0
         self.initial_route_ratio = None
+        self.initial_plan_accepted_before_execution = False
         self.dynamic_plan_valid = False
         self.dynamic_route_ratio = None
+        self.dynamic_plan_accepted_before_execution = False
+        self.first_initial_completion_time = None
+        self.first_dynamic_completion_time = None
         self.replan_acknowledged = False
         self.last_score = {}
         self.mission_version = 1
@@ -234,6 +238,34 @@ class WarehouseEvaluator(Node):
         tasks = self.current_tasks()
         table = {t['id']: t for t in tasks}
         expected = {tid for tid in table if tid not in self.completed}
+        phase = 'DYNAMIC' if self.dynamic_sent else 'INITIAL'
+
+        # Sem tarefas pendentes nao ha o que planejar: nao conceda credito novo.
+        if not expected:
+            if self.dynamic_sent:
+                if not self.dynamic_plan_accepted_before_execution:
+                    self.dynamic_plan_valid = False
+                    self.dynamic_route_ratio = None
+                    self.replan_acknowledged = False
+            else:
+                if not self.initial_plan_accepted_before_execution:
+                    self.initial_plan_submitted = True
+                    self.initial_plan_valid = False
+                    self.initial_plan_points = 0.0
+                    self.initial_route_ratio = None
+            self.publish_event({'event': 'PLAN_REJECTED', 'reason': 'no_pending_tasks', 'phase': phase})
+            self.publish_score()
+            return
+
+        # Um plano ja aceito antes da execucao nao pode ser substituido depois.
+        already_accepted = (self.dynamic_plan_accepted_before_execution
+                            if self.dynamic_sent
+                            else self.initial_plan_accepted_before_execution)
+        if already_accepted:
+            self.publish_event({'event': 'PLAN_REJECTED', 'reason': 'plan_already_locked', 'phase': phase})
+            self.publish_score()
+            return
+
         order = list(task_order)
         unique = set(order)
         known = unique.issubset(table.keys())
@@ -252,20 +284,35 @@ class WarehouseEvaluator(Node):
         edge_ratio = (valid_edges / len(dependency_edges)) if dependency_edges else 1.0
         coverage = (len(unique.intersection(expected)) / len(expected)) if expected else 1.0
         is_valid = known and no_duplicates and covers_pending and edge_ratio == 1.0
+        late = (self.first_dynamic_completion_time if self.dynamic_sent
+                else self.first_initial_completion_time) is not None
+        accepted = is_valid and not late
         if self.dynamic_sent:
-            self.dynamic_plan_valid = is_valid
+            self.dynamic_plan_valid = accepted
             self.replan_acknowledged = False
-            self.dynamic_route_ratio = self.route_ratio(order, tasks) if is_valid else None
+            self.dynamic_route_ratio = self.route_ratio(order, tasks) if accepted else None
+            self.dynamic_plan_accepted_before_execution = accepted
         else:
             self.initial_plan_submitted = True
-            self.initial_plan_valid = is_valid
-            self.initial_plan_points = 8.0 * coverage * edge_ratio * (1.0 if known and no_duplicates and unique.issubset(expected) else 0.0)
-            self.initial_route_ratio = self.route_ratio(order, tasks) if is_valid else None
-        self.publish_event({'event': 'PLAN_ACCEPTED' if is_valid else 'PLAN_INVALID',
-                            'phase': 'DYNAMIC' if self.dynamic_sent else 'INITIAL',
-                            'task_order': order, 'expected_pending': sorted(expected),
-                            'coverage': round(coverage, 3), 'dependency_ratio': round(edge_ratio, 3),
-                            'route_efficiency_ratio': round(self.dynamic_route_ratio if self.dynamic_sent and self.dynamic_route_ratio is not None else (self.initial_route_ratio or 0.0), 3)})
+            self.initial_plan_valid = accepted
+            self.initial_plan_points = (8.0 * coverage * edge_ratio
+                                        * (1.0 if known and no_duplicates and unique.issubset(expected) else 0.0)
+                                        if accepted else 0.0)
+            self.initial_route_ratio = self.route_ratio(order, tasks) if accepted else None
+            self.initial_plan_accepted_before_execution = accepted
+        if accepted:
+            event = 'PLAN_ACCEPTED'
+        elif late:
+            event = 'PLAN_REJECTED'
+        else:
+            event = 'PLAN_INVALID'
+        payload = {'event': event, 'phase': phase, 'task_order': order,
+                   'expected_pending': sorted(expected),
+                   'coverage': round(coverage, 3), 'dependency_ratio': round(edge_ratio, 3),
+                   'route_efficiency_ratio': round(self.dynamic_route_ratio if self.dynamic_sent and self.dynamic_route_ratio is not None else (self.initial_route_ratio or 0.0), 3)}
+        if late:
+            payload['reason'] = 'plan_submitted_after_execution'
+        self.publish_event(payload)
         self.publish_score()
 
     def route_ratio(self, order, tasks):
@@ -337,6 +384,11 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'unsupported_task_type'})
             return
         self.completed.add(task_id)
+        if self.dynamic_sent:
+            if self.first_dynamic_completion_time is None:
+                self.first_dynamic_completion_time = time.monotonic()
+        elif self.first_initial_completion_time is None:
+            self.first_initial_completion_time = time.monotonic()
         self.publish_event({'event': 'TASK_COMPLETED', 'task_id': task_id, 'type': task['type'],
                             'station': task['station'], 'item': task['item']})
         self.publish_mission('TASK_COMPLETED')
@@ -395,6 +447,8 @@ class WarehouseEvaluator(Node):
             'total': round(min(30.0, total), 2), 'maximum': 30.0,
             'initial_plan_valid': self.initial_plan_valid,
             'dynamic_plan_valid': self.dynamic_plan_valid,
+            'initial_plan_accepted_before_execution': self.initial_plan_accepted_before_execution,
+            'dynamic_plan_accepted_before_execution': self.dynamic_plan_accepted_before_execution,
             'replan_acknowledged': self.replan_acknowledged,
             'blocked_navigation_attempt': self.blocked_navigation_attempt,
             'finished': self.finished,
