@@ -2,6 +2,8 @@
 
 Pacote ROS 2 Humble / Gazebo Classic 11 (`ament_python`) baseado no mundo `aws_robomaker_small_warehouse_world`. Inclui avaliador de missão logística, serviços ROS 2, placas de identificação das estações, círculo colorido no objetivo ativo e três obstáculos móveis com colisão física, detectáveis por LiDAR 2D.
 
+[Demonstração simples do funcionamento da tarefa com tudo manual e require_plan_submission:= false.](https://drive.google.com/file/d/1wk9o-A0wy7rBiDrNnaD-kFOKjQDnGGEW/view?usp=sharing)
+
 ## 1. Instalação
 
 O mundo AWS é uma dependência externa. Compile sua branch `ros2` no mesmo workspace:
@@ -10,10 +12,10 @@ O mundo AWS é uma dependência externa. Compile sua branch `ros2` no mesmo work
 mkdir -p ~/robotica_ws/src
 cd ~/robotica_ws/src
 git clone --depth 1 --branch ros2 https://github.com/aws-robotics/aws-robomaker-small-warehouse-world.git
-# Extraia o pacote warehouse_task_challenge neste diretório.
+git clone git@github.com:davihdsantos/warehouse_task_challenge.git
 cd ~/robotica_ws
 rosdep install --from-paths src --ignore-src -r -y
-colcon build --packages-up-to warehouse_task_challenge
+colcon build
 source install/setup.bash
 ```
 
