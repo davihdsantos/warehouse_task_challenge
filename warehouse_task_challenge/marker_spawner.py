@@ -111,6 +111,7 @@ class MarkerSpawner(Node):
         self.marker_pub = self.create_publisher(MarkerArray, '/challenge04/visual_markers', 10)
         self.tf_static = StaticTransformBroadcaster(self)
         self.objective_payload = None
+        self.mission_received = False
         self.objective_signature = None
         self.objective_generation = 0
         self.active_objective_model = None
@@ -140,6 +141,10 @@ class MarkerSpawner(Node):
         tf.transform.rotation.w = 1.0
         self.tf_static.sendTransform(tf)
         self.create_subscription(String, '/challenge04/events', self.event_cb, 50)
+        mission_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                                 reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, '/challenge04/mission', self.mission_cb, mission_qos)
         self.create_subscription(ModelStates, '/gazebo/model_states', self.model_states_cb, 10)
         if self.visual_debug:
             latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
@@ -277,6 +282,31 @@ class MarkerSpawner(Node):
                     self.objective_retry_after[(self.objective_generation, 'sign')] = now + 1.5
                     self.delete_entity(name)
 
+    def mission_cb(self, msg):
+        try:
+            payload = json.loads(msg.data)
+            stations = payload.get('stations')
+            if not isinstance(stations, dict) or not stations:
+                return
+            changed = False
+            for name, position in stations.items():
+                old = self.stations.get(name)
+                if old is None or abs(float(old.get('x', 0.0)) - float(position['x'])) > 1e-6 or abs(float(old.get('y', 0.0)) - float(position['y'])) > 1e-6:
+                    changed = True
+                    break
+            self.stations = stations
+            self.mission_received = True
+            if changed:
+                # Remove old static station signs; the retry timer will respawn
+                # them at the coordinates published by the evaluator.
+                for name in list(self.spawned_station_markers):
+                    if name.startswith('challenge04_marker_'):
+                        self.delete_entity(name)
+                self.log_info('Coordenadas das estacoes atualizadas a partir de /challenge04/mission (%s).' %
+                              payload.get('scenario', {}).get('mode', 'STATIC'))
+        except Exception as exc:
+            self.log_warning('Falha ao ler estacoes de /challenge04/mission: %s' % exc)
+
     def retry_visual_spawns(self):
         if not self.visual_debug:
             return
@@ -290,7 +320,7 @@ class MarkerSpawner(Node):
                     'Aguardando /spawn_entity (gazebo_ros_factory). Marcadores visuais serao tentados novamente.')
             return
 
-        if self.show_station_signs:
+        if self.show_station_signs and self.mission_received:
             for station, data in self.stations.items():
                 self.spawn_entity('challenge04_marker_' + station,
                                   data['x'], data['y'], data['kind'])

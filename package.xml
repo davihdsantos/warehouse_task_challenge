@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>warehouse_task_challenge</name>
-  <version>0.4.8</version>
+  <version>0.4.9</version>
   <description>Prova 04: planejamento e execucao de tarefas no AWS RoboMaker Small Warehouse (ROS 2 Humble/Gazebo Classic).</description>
   <maintainer email="robotica@example.com">Equipe de Robotica</maintainer>
   <license>MIT</license>

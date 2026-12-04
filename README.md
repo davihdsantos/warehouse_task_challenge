@@ -1,4 +1,4 @@
-# Prova 04 — Planejamento de tarefas no AWS RoboMaker Small Warehouse
+# Prova 04 — Planejamento de tarefas no AWS RoboMaker Small Warehouse (v0.4.9)
 
 Pacote ROS 2 Humble / Gazebo Classic 11 (`ament_python`) baseado no mundo `aws_robomaker_small_warehouse_world`. Inclui avaliador de missão logística, serviços ROS 2, placas de identificação das estações, círculo colorido no objetivo ativo e três obstáculos móveis com colisão física, detectáveis por LiDAR 2D.
 
@@ -26,8 +26,8 @@ Principais parâmetros:
 | Seção | Parâmetros |
 |---|---|
 | `challenge` | `robot_name`, `arrival_tolerance`, `max_time_sec`, `verbose`, `verbose_state_period_sec`, `color_logs`, `visual_debug`, `require_plan_submission` |
-| `simulation` | `headless`, `start_rviz`, `warehouse_world` |
-| `mission` | `stations_file`, `mission_file` |
+| `simulation` | `headless`, `start_rviz`, `mapping_mode`, `warehouse_world` |
+| `mission` | arquivos JSON, `randomize`, `random_seed`, `position_jitter_m` |
 | `visual` | placas das estações, círculo do objetivo ativo, raio, altura e segmentos |
 | `dynamic_obstacles` | habilitação, arquivo de configuração e serviço Gazebo |
 | `dynamic_event` | habilitação e atraso do evento logístico |
@@ -43,15 +43,31 @@ challenge:
   require_plan_submission: true
   max_time_sec: 600.0
 
+simulation:
+  mapping_mode: false          # true: inicia o mundo sem inserir obstaculos dinamicos
+
+mission:
+  randomize: false              # false: pontos/tarefas estaticos; true: cenario aleatorio
+  random_seed: -1               # -1: nova semente; inteiro >=0: repete o mesmo cenario
+  position_jitter_m: 0.25       # deslocamento maximo dos pontos operacionais; HOME fica fixo
+
 dynamic_obstacles:
-  enabled: true
+  enabled: true                 # habilita os obstaculos quando mapping_mode=false
 
 dynamic_event:
   enabled: true
   delay_sec: 45.0
 ```
 
-Para testar sem submissão de plano, defina `challenge.require_plan_submission: false`. Para executar somente a missão inicial, sem o evento logístico aleatório, defina `dynamic_event.enabled: false`. Os obstáculos móveis são independentes do evento logístico; para desativá-los, defina também `dynamic_obstacles.enabled: false`.
+Para mapear o armazem sem obstaculos moveis, defina `simulation.mapping_mode: true`. Isso impede a insercao dos modelos com colisao no SDF e nao inicia o `dynamic_obstacle_manager`; o evento logistico e independente e continua sendo controlado por `dynamic_event.enabled`. `dynamic_obstacles.enabled: false` tambem impede os obstaculos, mesmo fora do modo de mapeamento.
+
+Perfis recomendados:
+
+- **Mapeamento:** `simulation.mapping_mode: true` e `mission.randomize: false`.
+- **Testes das equipes:** `simulation.mapping_mode: false` e `mission.randomize: false`.
+- **Pontuacao com cenario sorteado:** `simulation.mapping_mode: false` e `mission.randomize: true`.
+
+A configuracao padrao (`mission.randomize: false`) usa exatamente `stations.json` e `mission.json`, indicada para desenvolvimento e testes. Para uma rodada de pontuacao com pontos e tarefas aleatorios, altere `mission.randomize: true`. O avaliador desloca cada ponto operacional em um raio maximo de `position_jitter_m` ao redor das coordenadas-base, mantendo `HOME` fixo; escolhe aleatoriamente tres RACKs distintos, os produtos, a area de entrega inicial, a area alternativa de entrega e associa as tarefas T1–T7 a esses pontos. A estrutura de dependencias e os pesos de pontuacao permanecem iguais. `random_seed: -1` gera um cenario novo a cada execucao; um inteiro >= 0 reproduz exatamente o mesmo cenario. A semente e as atribuicoes geradas aparecem em `/challenge04/mission` e `/challenge04/score`. Use o modo estatico para testes e habilite a randomizacao somente para a avaliacao oficial, conforme necessario.
 
 Inicie o mundo e os recursos da prova:
 
@@ -63,7 +79,7 @@ O robô da equipe deve ser iniciado pelo launch/bringup próprio, próximo de `H
 
 ## 3. Missão e evento dinâmico
 
-A missão inicial é definida em `config/mission.json`:
+No modo estatico, a missao inicial e definida em `config/mission.json`. No modo aleatorio, esse arquivo serve como modelo da estrutura de tarefas e o avaliador gera atribuicoes/posicoes ao iniciar. A tabela abaixo mostra somente a configuracao estatica padrao:
 
 | ID | Operação | Item | Estação | Dependência |
 |---|---|---|---|---|
@@ -73,9 +89,9 @@ A missão inicial é definida em `config/mission.json`:
 | T4 | DELIVER | SKU-B | PACK_A | T3 |
 | T5 | INSPECT | — | AUDIT | — |
 
-Com `dynamic_event.enabled: true`, após o atraso configurado contado a partir de `/challenge04/start`, `PACK_A` é bloqueada, as entregas pendentes são redirecionadas para `PACK_B` e são adicionadas T6 (PICK de SKU-C em RACK_D) e T7 (DELIVER de SKU-C em PACK_B, dependente de T6). Se o evento estiver desativado, a missão termina após T1–T5.
+Com `dynamic_event.enabled: true`, após o atraso configurado contado a partir de `/challenge04/start`, uma das áreas PACK é bloqueada, as entregas pendentes são redirecionadas para a outra e são adicionadas T6 (PICK) e T7 (DELIVER, dependente de T6). No modo estático, a área bloqueada é PACK_A e a alternativa é PACK_B. No modo aleatório, essas duas áreas são sorteadas como bloqueada/inicial e alternativa, e o RACK e o produto de T6 também são sorteados. Se o evento estiver desativado, a missão termina após T1–T5.
 
-As posições das estações estão em `config/stations.json`. Os pontos são posições de aproximação no frame `world` e podem ser ajustados nesse arquivo.
+As posicoes-base das estacoes estao em `config/stations.json`. No modo estatico, sao usadas sem alteracao; no modo aleatorio, servem como centros dos deslocamentos limitados definidos por `mission.position_jitter_m`. O marcador visual recebe as coordenadas efetivas pelo topico `/challenge04/mission`.
 
 ## 4. Avaliação
 
@@ -201,7 +217,7 @@ O debug visual mantém placas/postes de identificação nas estações e mostra 
 
 Com `challenge.verbose: true`, o avaliador informa o estado da prova e a leitura de `/gazebo/model_states`. Com `challenge.color_logs: true`, os prefixos são diferenciados: ciano `[AVALIADOR]`, magenta `[DEBUG VISUAL]` e amarelo `[OBSTACULOS]`; mensagens externas mantêm o formato padrão dos respectivos nós.
 
-Os três obstáculos dinâmicos têm colisão física e percorrem trajetórias de ida e volta pelos corredores. São movidos por `dynamic_obstacle_manager` e iniciam com `/challenge04/start`. As trajetórias e dimensões estão em `config/dynamic_obstacles.json` e `config/dynamic_obstacles.sdf`. Os grupos devem detectar os obstáculos pelo próprio `sensor_msgs/msg/LaserScan`; o tópico de estado é apenas diagnóstico.
+Os tres obstaculos dinamicos tem colisao fisica e percorrem trajetorias de ida e volta pelos corredores. Sao inseridos no mundo somente quando `simulation.mapping_mode: false` e `dynamic_obstacles.enabled: true`; o `dynamic_obstacle_manager` inicia o movimento com `/challenge04/start`. As trajetórias e dimensões estão em `config/dynamic_obstacles.json` e `config/dynamic_obstacles.sdf`. Os grupos devem detectar os obstáculos pelo próprio `sensor_msgs/msg/LaserScan`; o tópico de estado é apenas diagnóstico.
 
 ## 8. Referência de estações
 

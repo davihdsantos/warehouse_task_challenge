@@ -1,5 +1,5 @@
 # Configuracao central da Prova 04.
-# Os argumentos passados ao ros2 launch podem sobrescrever estes valores.
+# Defina aqui os parametros usados pelo launch; mantenha os valores padrao neste arquivo.
 
 challenge:
   robot_name: "my_robot"       # Nome exato do modelo no Gazebo
@@ -14,11 +14,15 @@ challenge:
 simulation:
   headless: false                    # true: inicia Gazebo sem janela
   start_rviz: false                  # true: abre RViz
+  mapping_mode: false                # true: carrega o warehouse sem obstaculos dinamicos
   warehouse_world: ""               # SDF alternativo; vazio usa o mundo AWS instalado
 
 mission:
   stations_file: "stations.json"
   mission_file: "mission.json"
+  randomize: false                   # false: cenario estatico; true: pontos/tarefas aleatorios
+  random_seed: -1                    # -1: nova semente a cada execucao; >=0: resultado reproduzivel
+  position_jitter_m: 0.25            # deslocamento maximo dos pontos operacionais (HOME permanece fixo)
 
 visual:
   show_station_signs: true            # Placas/postes das estacoes

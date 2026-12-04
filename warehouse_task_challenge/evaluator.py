@@ -3,6 +3,7 @@
 import copy
 import json
 import math
+import secrets
 import time
 
 import rclpy
@@ -11,6 +12,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPo
 from std_msgs.msg import String
 from gazebo_msgs.msg import ModelStates
 from std_srvs.srv import Trigger
+
+from .scenario_generator import generate_randomized_scenario
 
 
 class WarehouseEvaluator(Node):
@@ -23,6 +26,10 @@ class WarehouseEvaluator(Node):
         self.declare_parameter('dynamic_event_enabled', True)
         self.declare_parameter('stations_file', '')
         self.declare_parameter('mission_file', '')
+        self.declare_parameter('randomize_mission', False)
+        self.declare_parameter('random_seed', -1)
+        self.declare_parameter('position_jitter_m', 0.25)
+        self.declare_parameter('mapping_mode', False)
         self.declare_parameter('verbose', False)
         self.declare_parameter('color_logs', True)
         self.declare_parameter('verbose_state_period_sec', 2.0)
@@ -44,10 +51,26 @@ class WarehouseEvaluator(Node):
         self.max_time_sec = float(self.get_parameter('max_time_sec').value)
         self.dynamic_event_delay_sec = float(self.get_parameter('dynamic_event_delay_sec').value)
         self.dynamic_event_enabled = bool(self.get_parameter('dynamic_event_enabled').value)
-        self.stations = self._load_json(self.get_parameter('stations_file').value)
-        self.mission_spec = self._load_json(self.get_parameter('mission_file').value)
+        self.mapping_mode = bool(self.get_parameter('mapping_mode').value)
+        static_stations = self._load_json(self.get_parameter('stations_file').value)
+        static_mission = self._load_json(self.get_parameter('mission_file').value)
+        self.randomize_mission = bool(self.get_parameter('randomize_mission').value)
+        configured_seed = int(self.get_parameter('random_seed').value)
+        self.position_jitter_m = max(0.0, min(0.60, float(self.get_parameter('position_jitter_m').value)))
+        self.random_seed_used = None
+        if self.randomize_mission:
+            self.random_seed_used = configured_seed if configured_seed >= 0 else secrets.randbits(31)
+            self.stations, self.mission_spec, self.randomization_metadata = generate_randomized_scenario(
+                static_stations, static_mission, self.random_seed_used, self.position_jitter_m)
+        else:
+            self.stations = static_stations
+            self.mission_spec = static_mission
+            self.randomization_metadata = {'mode': 'STATIC', 'seed': None}
         self.initial_tasks = copy.deepcopy(self.mission_spec['initial_tasks'])
         self.dynamic_tasks = copy.deepcopy(self.mission_spec['dynamic_tasks'])
+        self.dynamic_event_spec = copy.deepcopy(self.mission_spec.get('dynamic_event', {}))
+        self.dynamic_blocked_station = str(self.dynamic_event_spec.get('blocked_station', 'PACK_A'))
+        self.dynamic_reroute = dict(self.dynamic_event_spec.get('reroute', {'T2': 'PACK_B', 'T4': 'PACK_B'}))
 
         latched = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
                              reliability=ReliabilityPolicy.RELIABLE,
@@ -78,6 +101,11 @@ class WarehouseEvaluator(Node):
                                ('OBRIGATORIA (planejamento da equipe)' if self.require_plan_submission else 'DESATIVADA (modo de analise do avaliador)'))
         self.log_info('Evento logistico automatico: %s.' %
                                ('ATIVADO' if self.dynamic_event_enabled else 'DESATIVADO (somente missao inicial)'))
+        self.log_info('Modo de mapeamento: %s.' % ('ATIVADO - sem obstaculos dinamicos' if self.mapping_mode else 'desativado'))
+        self.log_info('Cenario: %s%s.' % (
+            self.randomization_metadata.get('mode'),
+            (' | seed=%s | jitter_max=%.2f m' % (self.random_seed_used, self.position_jitter_m))
+            if self.randomize_mission else ' (configuracao estatica)'))
         self.log_info('Modo verbose: %s (periodo de estado: %.1f s)' %
                                ('ATIVADO' if self.verbose else 'desativado', self.verbose_state_period_sec))
         self.vlog('Assinatura ativa em /gazebo/model_states; aguardando o modelo %r.' % self.robot_name)
@@ -170,9 +198,10 @@ class WarehouseEvaluator(Node):
         tasks = copy.deepcopy(self.initial_tasks)
         if self.dynamic_sent:
             for task in tasks:
-                if task['id'] in ('T2', 'T4') and task['id'] not in self.completed:
-                    task['station'] = 'PACK_B'
-                    task['description'] += ' (redirecionada apos bloqueio de PACK_A)'
+                destination = self.dynamic_reroute.get(task['id'])
+                if destination and task['id'] not in self.completed:
+                    task['station'] = destination
+                    task['description'] += ' (redirecionada apos bloqueio de %s)' % self.dynamic_blocked_station
             tasks.extend(copy.deepcopy(self.dynamic_tasks))
         return tasks
 
@@ -206,6 +235,8 @@ class WarehouseEvaluator(Node):
             'blocked_stations': sorted(self.blocked_stations),
             'time_limit_sec': self.max_time_sec,
             'dynamic_event_enabled': self.dynamic_event_enabled,
+            'scenario': copy.deepcopy(self.randomization_metadata),
+            'mapping_mode': self.mapping_mode,
             'require_plan_submission': self.require_plan_submission,
             'evaluation_mode': 'TEAM_PLANNING' if self.require_plan_submission else 'EVALUATOR_ONLY',
             'topics': {'commands': '/challenge04/commands', 'events': '/challenge04/events', 'score': '/challenge04/score', 'visual_objective': '/challenge04/visual_objective'},
@@ -238,7 +269,8 @@ class WarehouseEvaluator(Node):
         if not self.started:
             return result('IDLE', 'WAITING_START', 'HOME', ['START TO BEGIN', 'MISSION READY', 'AT HOME'], visible=False)
         if self.require_plan_submission and self.dynamic_sent and not self.dynamic_plan_valid:
-            return result('REPLAN', 'REPLAN_REQUIRED', 'PACK_A', ['PACK-A BLOCKED', 'REPLAN MISSION', 'GET NEW PLAN'], visible=False)
+            blocked = self.dynamic_blocked_station
+            return result('REPLAN', 'REPLAN_REQUIRED', blocked, [blocked.replace('_', '-') + ' BLOCKED', 'REPLAN MISSION', 'GET NEW PLAN'], visible=False)
         if self.require_plan_submission and not self.dynamic_sent and not self.initial_plan_valid:
             status = 'PLAN_INVALID' if self.initial_plan_submitted else 'PLAN_REQUIRED'
             lines = ['FIX TASK PLAN', 'CHECK DEPEND', 'SUBMIT AGAIN'] if self.initial_plan_submitted else ['SUBMIT PLAN', 'SELECT TASKS', 'GET MISSION']
@@ -305,7 +337,8 @@ class WarehouseEvaluator(Node):
             self.start_time = time.monotonic()
             self.publish_event({'event': 'STARTED', 'time_limit_sec': self.max_time_sec,
                                 'dynamic_event_enabled': self.dynamic_event_enabled,
-                                'dynamic_event_delay_sec': self.dynamic_event_delay_sec if self.dynamic_event_enabled else None})
+                                'dynamic_event_delay_sec': self.dynamic_event_delay_sec if self.dynamic_event_enabled else None,
+                                'scenario': copy.deepcopy(self.randomization_metadata)})
             if not self.require_plan_submission:
                 # Recompute from the robot's measured Gazebo pose at the actual start.
                 self.activate_automatic_plan('INITIAL', publish_event=True)
@@ -724,21 +757,27 @@ class WarehouseEvaluator(Node):
             self.vlog('Tarefa %s concluida; nao ha outra tarefa liberada na sequencia atual.' % task_id)
 
     def trigger_dynamic_event(self):
-        self.vlog('Evento dinamico: bloqueio de PACK_A e atualizacao da missao.')
+        blocked_station = self.dynamic_blocked_station
+        reroute = {task_id: station for task_id, station in self.dynamic_reroute.items()
+                   if task_id not in self.completed}
+        added_task_ids = [task['id'] for task in self.dynamic_tasks]
+        message = str(self.dynamic_event_spec.get(
+            'message', '%s interditada; redirecionar tarefas pendentes e incluir tarefas dinamicas.' % blocked_station))
+        self.vlog('Evento dinamico: bloqueio de %s e atualizacao da missao.' % blocked_station)
         self.dynamic_sent = True
         self.mission_version = 2
         self.active_plan_order = []
-        self.blocked_stations.add('PACK_A')
-        if self.target_station == 'PACK_A':
+        self.blocked_stations.add(blocked_station)
+        if self.target_station == blocked_station:
             self.target_station = None
             self.arrived = False
         if not self.require_plan_submission:
             self.activate_automatic_plan('DYNAMIC', publish_event=True)
         self.publish_mission('DYNAMIC_UPDATE')
-        self.publish_event({'event': 'DYNAMIC_CHANGE', 'blocked_station': 'PACK_A',
-                            'rerouted_pending_tasks': {'T2': 'PACK_B', 'T4': 'PACK_B'},
-                            'added_tasks': ['T6', 'T7'],
-                            'message': 'PACK_A interditada; replaneje as entregas pendentes para PACK_B e inclua T6/T7.'})
+        self.publish_event({'event': 'DYNAMIC_CHANGE', 'blocked_station': blocked_station,
+                            'rerouted_pending_tasks': reroute,
+                            'added_tasks': added_task_ids,
+                            'message': message})
         self.publish_score()
         self.publish_visual_objective('DYNAMIC_CHANGE')
 
@@ -784,6 +823,8 @@ class WarehouseEvaluator(Node):
         maximum_score = 30.0 if self.dynamic_event_enabled else 21.0
         return {
             'challenge': '04', 'completed_tasks': sorted(self.completed),
+            'scenario': copy.deepcopy(self.randomization_metadata),
+            'mapping_mode': self.mapping_mode,
             'pending_tasks': sorted(set(t['id'] for t in self.current_tasks()) - self.completed),
             'elapsed_sec': round(self.elapsed(), 2), 'components': components,
             'total': round(min(maximum_score, total), 2), 'maximum': maximum_score,

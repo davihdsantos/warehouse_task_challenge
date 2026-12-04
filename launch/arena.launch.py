@@ -80,6 +80,10 @@ def _prepare_and_launch(context, *args, **kwargs):
     circle_strip_height = _override(context, 'circle_strip_height', float(visual.get('circle_strip_height', 0.022)), float)
     headless = _override(context, 'headless', bool(simulation.get('headless', False)), _as_bool)
     start_rviz = _override(context, 'start_rviz', bool(simulation.get('start_rviz', False)), _as_bool)
+    mapping_mode = bool(simulation.get('mapping_mode', False))
+    randomize_mission = bool(mission.get('randomize', False))
+    random_seed = int(mission.get('random_seed', -1))
+    position_jitter_m = float(mission.get('position_jitter_m', 0.25))
 
     stations_file = _resolve_config_path(settings_dir, mission.get('stations_file'), 'stations.json')
     mission_file = _resolve_config_path(settings_dir, mission.get('mission_file'), 'mission.json')
@@ -105,13 +109,15 @@ def _prepare_and_launch(context, *args, **kwargs):
         ros = ET.SubElement(plugin, 'ros')
         ET.SubElement(ros, 'namespace').text = '/gazebo'
         ET.SubElement(plugin, 'update_rate').text = '30.0'
-    if enable_dynamic_obstacles:
+    spawn_dynamic_obstacles = enable_dynamic_obstacles and not mapping_mode
+    if spawn_dynamic_obstacles:
         obstacle_sdf = os.path.join(config_dir, 'dynamic_obstacles.sdf')
         obstacle_tree = ET.parse(obstacle_sdf)
         for model in list(obstacle_tree.getroot().findall('model')):
             world.append(model)
 
-    patched_world = os.path.join(tempfile.gettempdir(), 'challenge04_small_warehouse_dynamic.world')
+    world_variant = 'mapping' if mapping_mode or not enable_dynamic_obstacles else 'dynamic'
+    patched_world = os.path.join(tempfile.gettempdir(), 'challenge04_small_warehouse_%s.world' % world_variant)
     tree.write(patched_world, encoding='utf-8', xml_declaration=True)
 
     # Use gazebo_ros directly so the patched AWS world is passed to gzserver.
@@ -141,6 +147,10 @@ def _prepare_and_launch(context, *args, **kwargs):
         'dynamic_event_enabled': enable_dynamic_event,
         'stations_file': stations_file,
         'mission_file': mission_file,
+        'randomize_mission': randomize_mission,
+        'random_seed': random_seed,
+        'position_jitter_m': position_jitter_m,
+        'mapping_mode': mapping_mode,
         'verbose': verbose,
         'color_logs': color_logs,
         'verbose_state_period_sec': verbose_state_period_sec,
@@ -171,7 +181,7 @@ def _prepare_and_launch(context, *args, **kwargs):
         actions.append(gzclient_action)
     actions.append(TimerAction(period=4.0, actions=[evaluator, marker_spawner]))
 
-    if enable_dynamic_obstacles:
+    if spawn_dynamic_obstacles:
         obstacle_manager = Node(
             package='warehouse_task_challenge', executable='dynamic_obstacle_manager', output='screen',
             parameters=[{
