@@ -20,12 +20,17 @@ class WarehouseEvaluator(Node):
         self.declare_parameter('arrival_tolerance', 0.65)
         self.declare_parameter('max_time_sec', 600.0)
         self.declare_parameter('dynamic_event_delay_sec', 45.0)
+        self.declare_parameter('dynamic_event_enabled', True)
         self.declare_parameter('stations_file', '')
         self.declare_parameter('mission_file', '')
         self.declare_parameter('verbose', False)
         self.declare_parameter('verbose_state_period_sec', 2.0)
+        self.declare_parameter('visual_debug', True)
+        self.declare_parameter('require_plan_submission', True)
         self.robot_name = str(self.get_parameter('robot_name').value)
         self.verbose = bool(self.get_parameter('verbose').value)
+        self.visual_debug = bool(self.get_parameter('visual_debug').value)
+        self.require_plan_submission = bool(self.get_parameter('require_plan_submission').value)
         self.verbose_state_period_sec = max(0.5, float(self.get_parameter('verbose_state_period_sec').value))
         # Telemetria de /gazebo/model_states para diagnostico.
         self.model_states_message_count = 0
@@ -36,6 +41,7 @@ class WarehouseEvaluator(Node):
         self.arrival_tolerance = float(self.get_parameter('arrival_tolerance').value)
         self.max_time_sec = float(self.get_parameter('max_time_sec').value)
         self.dynamic_event_delay_sec = float(self.get_parameter('dynamic_event_delay_sec').value)
+        self.dynamic_event_enabled = bool(self.get_parameter('dynamic_event_enabled').value)
         self.stations = self._load_json(self.get_parameter('stations_file').value)
         self.mission_spec = self._load_json(self.get_parameter('mission_file').value)
         self.initial_tasks = copy.deepcopy(self.mission_spec['initial_tasks'])
@@ -47,6 +53,7 @@ class WarehouseEvaluator(Node):
         self.mission_pub = self.create_publisher(String, '/challenge04/mission', latched)
         self.events_pub = self.create_publisher(String, '/challenge04/events', 50)
         self.score_pub = self.create_publisher(String, '/challenge04/score', latched)
+        self.visual_objective_pub = self.create_publisher(String, '/challenge04/visual_objective', latched)
         self.create_subscription(String, '/challenge04/commands', self.command_cb, 50)
         self.create_subscription(ModelStates, '/gazebo/model_states', self.model_states_cb, 10)
 
@@ -57,11 +64,18 @@ class WarehouseEvaluator(Node):
         self.create_service(Trigger, '/challenge04/get_score', self.get_score_cb)
 
         self._reset_state()
+        if not self.require_plan_submission:
+            self.activate_automatic_plan('INITIAL', publish_event=False)
         self.timer = self.create_timer(0.1, self.tick)
         self.publish_mission('INITIAL')
         self.publish_event({'event': 'READY', 'message': 'Aguardando /challenge04/start'})
         self.publish_score()
+        self.publish_visual_objective('INITIALIZED')
         self.get_logger().info('Prova 04: avaliador pronto. Robot model=%s' % self.robot_name)
+        self.get_logger().info('Submissao de plano: %s.' %
+                               ('OBRIGATORIA (planejamento da equipe)' if self.require_plan_submission else 'DESATIVADA (modo de analise do avaliador)'))
+        self.get_logger().info('Evento logistico automatico: %s.' %
+                               ('ATIVADO' if self.dynamic_event_enabled else 'DESATIVADO (somente missao inicial)'))
         self.get_logger().info('Modo verbose: %s (periodo de estado: %.1f s)' %
                                ('ATIVADO' if self.verbose else 'desativado', self.verbose_state_period_sec))
         self.vlog('Assinatura ativa em /gazebo/model_states; aguardando o modelo %r.' % self.robot_name)
@@ -127,6 +141,7 @@ class WarehouseEvaluator(Node):
         self.initial_route_ratio = None
         self.dynamic_plan_valid = False
         self.dynamic_route_ratio = None
+        self.active_plan_order = []
         self.replan_acknowledged = False
         self.last_score = {}
         self.mission_version = 1
@@ -170,14 +185,87 @@ class WarehouseEvaluator(Node):
             'ready_tasks': ready, 'completed_tasks': sorted(self.completed),
             'blocked_stations': sorted(self.blocked_stations),
             'time_limit_sec': self.max_time_sec,
-            'topics': {'commands': '/challenge04/commands', 'events': '/challenge04/events', 'score': '/challenge04/score'},
+            'dynamic_event_enabled': self.dynamic_event_enabled,
+            'require_plan_submission': self.require_plan_submission,
+            'evaluation_mode': 'TEAM_PLANNING' if self.require_plan_submission else 'EVALUATOR_ONLY',
+            'topics': {'commands': '/challenge04/commands', 'events': '/challenge04/events', 'score': '/challenge04/score', 'visual_objective': '/challenge04/visual_objective'},
             'services': {'get_task': '/challenge04/get_task', 'get_mission': '/challenge04/get_mission'},
+            'automatic_reference_order': list(self.active_plan_order) if not self.require_plan_submission else None,
         }
 
     def publish_mission(self, reason):
         payload = self.mission_payload()
         payload['publication_reason'] = reason
         self._publish_json(self.mission_pub, payload)
+
+    def visual_objective_payload(self, reason='STATE_UPDATE'):
+        """Build a human-readable description of the next mission objective."""
+        def result(mode, status, station, lines, task=None, visible=True):
+            station_data = self.stations.get(station, self.stations.get('HOME', {'x': 0.0, 'y': 0.0}))
+            return {
+                'visible': bool(visible), 'mode': mode, 'status': status,
+                'task_id': task.get('id') if task else None,
+                'task_type': task.get('type') if task else mode,
+                'item': task.get('item') if task else None,
+                'station': station, 'x': float(station_data['x']), 'y': float(station_data['y']),
+                'lines': lines, 'mission_version': self.mission_version,
+                'publication_reason': reason,
+            }
+
+        if self.finished:
+            station = self.target_station if self.target_station in self.stations else 'HOME'
+            return result('DONE', 'FINISHED', station, ['MISSION DONE', 'ALL TASKS OK', 'STOP'], visible=False)
+        if not self.started:
+            return result('IDLE', 'WAITING_START', 'HOME', ['START TO BEGIN', 'MISSION READY', 'AT HOME'], visible=False)
+        if self.require_plan_submission and self.dynamic_sent and not self.dynamic_plan_valid:
+            return result('REPLAN', 'REPLAN_REQUIRED', 'PACK_A', ['PACK-A BLOCKED', 'REPLAN MISSION', 'GET NEW PLAN'], visible=False)
+        if self.require_plan_submission and not self.dynamic_sent and not self.initial_plan_valid:
+            status = 'PLAN_INVALID' if self.initial_plan_submitted else 'PLAN_REQUIRED'
+            lines = ['FIX TASK PLAN', 'CHECK DEPEND', 'SUBMIT AGAIN'] if self.initial_plan_submitted else ['SUBMIT PLAN', 'SELECT TASKS', 'GET MISSION']
+            return result('PLAN', status, 'HOME', lines, visible=False)
+
+        tasks = self.current_tasks()
+        table = {task['id']: task for task in tasks}
+        pending = {task['id']: task for task in tasks if task['id'] not in self.completed}
+        ready = [task for task in tasks if task['id'] in pending and
+                 set(task.get('depends_on', [])).issubset(self.completed)]
+        ordered_pending = [table[tid] for tid in self.active_plan_order if tid in table and tid in pending]
+        # The first non-completed task in the accepted/automatic order is the
+        # authoritative visual objective. This prevents an old target_station
+        # value from leaving the circle at a station that is no longer next.
+        task = ordered_pending[0] if ordered_pending else None
+        if task is None and self.target_station:
+            at_target = [t for t in tasks if t['id'] in pending and t['station'] == self.target_station]
+            at_target_ready = [t for t in at_target if set(t.get('depends_on', [])).issubset(self.completed)]
+            task = at_target_ready[0] if at_target_ready else (at_target[0] if at_target else None)
+        if task is None and ready:
+            task = ready[0]
+        if task is None:
+            if not pending:
+                station = self.target_station if self.target_station in self.stations else 'HOME'
+                return result('DONE', 'ALL_TASKS_COMPLETED', station, ['ALL TASKS DONE', 'MISSION COMPLETE', 'WAIT EVENT'], visible=False)
+            return result('PLAN', 'PLAN_INCOMPLETE', 'HOME', ['CHECK TASK PLAN', 'WAIT DEPENDENCY', 'GET MISSION'], visible=False)
+
+        station = task['station']
+        action = {'PICK': 'PICK', 'DELIVER': 'DELIVER', 'INSPECT': 'INSPECT'}.get(task['type'], task['type'])
+        is_current_target = self.target_station == station
+        if is_current_target and self.arrived:
+            status, first = 'ARRIVED', 'ARRIVED'
+            second = ('%s %s' % (action, task['item'])) if task.get('item') else 'DO INSPECTION'
+        else:
+            status = 'NAVIGATING' if is_current_target else 'NEXT_OBJECTIVE'
+            first = 'NEXT %s' % action
+            second = ('ITEM %s' % task['item']) if task.get('item') else 'DO INSPECTION'
+        return result(task['type'], status, station,
+                      [first, second, 'AT %s' % station.replace('_', '-')], task)
+
+    def publish_visual_objective(self, reason='STATE_UPDATE'):
+        if not self.visual_debug:
+            return
+        payload = self.visual_objective_payload(reason)
+        self._publish_json(self.visual_objective_pub, payload)
+        self.vlog('Objetivo visual: %s em %s (%s).' %
+                  (payload.get('task_id') or payload.get('mode'), payload.get('station'), payload.get('status')))
 
     def start_cb(self, request, response):
         self.vlog('Servico /challenge04/start solicitado.')
@@ -196,8 +284,14 @@ class WarehouseEvaluator(Node):
             self.started = True
             self.start_time = time.monotonic()
             self.publish_event({'event': 'STARTED', 'time_limit_sec': self.max_time_sec,
-                                'dynamic_event_delay_sec': self.dynamic_event_delay_sec})
+                                'dynamic_event_enabled': self.dynamic_event_enabled,
+                                'dynamic_event_delay_sec': self.dynamic_event_delay_sec if self.dynamic_event_enabled else None})
+            if not self.require_plan_submission:
+                # Recompute from the robot's measured Gazebo pose at the actual start.
+                self.activate_automatic_plan('INITIAL', publish_event=True)
+                self.publish_mission('AUTO_PLAN_CREATED')
             self.publish_score()
+            self.publish_visual_objective('STARTED')
             self.vlog('Cronometro iniciado; pose inicial=(%.3f, %.3f).' % self.robot_xy)
         response.success = True
         response.message = 'Prova 04 iniciada; cronometro iniciado agora.'
@@ -206,9 +300,12 @@ class WarehouseEvaluator(Node):
     def reset_cb(self, request, response):
         self.vlog('Servico /challenge04/reset solicitado.')
         self._reset_state()
+        if not self.require_plan_submission:
+            self.activate_automatic_plan('INITIAL', publish_event=False)
         self.publish_mission('RESET')
         self.publish_event({'event': 'RESET'})
         self.publish_score()
+        self.publish_visual_objective('RESET')
         response.success = True
         response.message = 'Avaliador reiniciado. Chame /challenge04/start para iniciar o cronometro.'
         self.vlog('Estado da prova reiniciado; aguardando /challenge04/start.')
@@ -269,11 +366,17 @@ class WarehouseEvaluator(Node):
         elif action == 'submit_plan':
             self.handle_submit_plan(command.get('task_order', []))
         elif action == 'replan_ack':
-            self.replan_acknowledged = bool(self.dynamic_sent and self.dynamic_plan_valid and not self.blocked_navigation_attempt)
-            self.publish_event({'event': 'REPLAN_ACKNOWLEDGED' if self.replan_acknowledged else 'REPLAN_ACK_REJECTED',
-                                'reason': command.get('reason', ''),
-                                'requires_valid_dynamic_plan': True})
-            self.publish_score()
+            if not self.require_plan_submission:
+                self.publish_event({'event': 'REPLAN_ACK_NOT_REQUIRED',
+                                    'reason': 'automatic_reference_plan_mode',
+                                    'accepted': bool(self.dynamic_sent and self.dynamic_plan_valid)})
+            else:
+                self.replan_acknowledged = bool(self.dynamic_sent and self.dynamic_plan_valid and not self.blocked_navigation_attempt)
+                self.publish_event({'event': 'REPLAN_ACKNOWLEDGED' if self.replan_acknowledged else 'REPLAN_ACK_REJECTED',
+                                    'reason': command.get('reason', ''),
+                                    'requires_valid_dynamic_plan': True})
+                self.publish_score()
+                self.publish_visual_objective('REPLAN_ACK')
         else:
             self.publish_event({'event': 'COMMAND_REJECTED', 'reason': 'unknown_action', 'action': action})
 
@@ -288,12 +391,98 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'NAVIGATION_REJECTED', 'reason': 'station_blocked', 'station': station})
             self.publish_score()
             return
+        if not self.require_plan_submission and self.target_station and station != self.target_station:
+            self.publish_event({'event': 'NAVIGATION_REJECTED', 'reason': 'automatic_sequence_target_mismatch',
+                                'station': station, 'expected_station': self.target_station})
+            return
+        if not self.require_plan_submission and self.target_station is None:
+            self.publish_event({'event': 'NAVIGATION_REJECTED', 'reason': 'no_pending_automatic_objective',
+                                'station': station})
+            return
         self.target_station = station
         self.arrived = False
         self.publish_event({'event': 'NAVIGATION_REQUESTED', 'station': station,
                             'x': self.stations[station]['x'], 'y': self.stations[station]['y']})
+        self.publish_visual_objective('NAVIGATION_REQUESTED')
+
+    def shortest_dependency_order(self, tasks):
+        """Return a shortest feasible station sequence for all pending tasks."""
+        table = {task['id']: task for task in tasks}
+        pending = frozenset(tid for tid in table if tid not in self.completed)
+        if not pending:
+            return []
+        home = self.robot_xy if self.robot_xy is not None else (
+            float(self.stations['HOME']['x']), float(self.stations['HOME']['y']))
+        memo = {}
+
+        def solve(remaining, last_id):
+            key = (remaining, last_id)
+            if key in memo:
+                return memo[key]
+            if not remaining:
+                return (0.0, [])
+            if last_id is None:
+                last_xy = home
+            else:
+                last_station = table[last_id]['station']
+                last_xy = (float(self.stations[last_station]['x']), float(self.stations[last_station]['y']))
+            already_selected = set(pending) - set(remaining)
+            done = set(self.completed) | already_selected
+            best_cost = float('inf')
+            best_order = []
+            for task_id in sorted(remaining):
+                task = table[task_id]
+                if not set(task.get('depends_on', [])).issubset(done):
+                    continue
+                station = task['station']
+                point = (float(self.stations[station]['x']), float(self.stations[station]['y']))
+                leg = math.hypot(point[0] - last_xy[0], point[1] - last_xy[1])
+                rest_cost, rest_order = solve(frozenset(set(remaining) - {task_id}), task_id)
+                total = leg + rest_cost
+                if total < best_cost:
+                    best_cost = total
+                    best_order = [task_id] + rest_order
+            memo[key] = (best_cost, best_order)
+            return memo[key]
+
+        _, order = solve(pending, None)
+        return order
+
+    def activate_automatic_plan(self, phase, publish_event=True):
+        """Use an evaluator-generated valid route when team plan submission is disabled."""
+        tasks = self.current_tasks()
+        order = self.shortest_dependency_order(tasks)
+        valid = len(order) == sum(1 for task in tasks if task['id'] not in self.completed)
+        if phase == 'DYNAMIC':
+            self.dynamic_plan_valid = valid
+            self.dynamic_route_ratio = self.route_ratio(order, tasks) if valid else 0.0
+            self.replan_acknowledged = valid and not self.blocked_navigation_attempt
+        else:
+            self.initial_plan_submitted = True
+            self.initial_plan_valid = valid
+            self.initial_plan_points = 8.0 if valid else 0.0
+            self.initial_route_ratio = self.route_ratio(order, tasks) if valid else 0.0
+        self.active_plan_order = list(order) if valid else []
+        if self.active_plan_order:
+            next_task = next(task for task in tasks if task['id'] == self.active_plan_order[0])
+            self.target_station = next_task['station']
+            self.arrived = False
+        else:
+            self.target_station = None
+            self.arrived = False
+        if publish_event:
+            self.publish_event({'event': 'PLAN_AUTO_ACCEPTED' if valid else 'PLAN_AUTO_FAILED',
+                                'phase': phase, 'task_order': order,
+                                'route_efficiency_ratio': round((self.dynamic_route_ratio if phase == 'DYNAMIC' else self.initial_route_ratio) or 0.0, 3),
+                                'message': 'Sequencia de referencia calculada pelo avaliador.'})
+        self.vlog('Plano automatico %s: %s.' % ('aceito' if valid else 'falhou', order))
 
     def handle_submit_plan(self, task_order):
+        if not self.require_plan_submission:
+            self.publish_event({'event': 'PLAN_SUBMISSION_IGNORED',
+                                'reason': 'automatic_reference_plan_mode',
+                                'message': 'Envio de plano desativado; o avaliador seleciona a sequencia de referencia.'})
+            return
         self.vlog('Plano recebido (%s): %s.' % ('dinamico' if self.dynamic_sent else 'inicial', task_order))
         if not isinstance(task_order, list) or not all(isinstance(x, str) for x in task_order):
             self.publish_event({'event': 'PLAN_REJECTED', 'reason': 'task_order_must_be_string_list'})
@@ -323,17 +512,20 @@ class WarehouseEvaluator(Node):
             self.dynamic_plan_valid = is_valid
             self.replan_acknowledged = False
             self.dynamic_route_ratio = self.route_ratio(order, tasks) if is_valid else None
+            self.active_plan_order = list(order) if is_valid else []
         else:
             self.initial_plan_submitted = True
             self.initial_plan_valid = is_valid
             self.initial_plan_points = 8.0 * coverage * edge_ratio * (1.0 if known and no_duplicates and unique.issubset(expected) else 0.0)
             self.initial_route_ratio = self.route_ratio(order, tasks) if is_valid else None
+            self.active_plan_order = list(order) if is_valid else []
         self.publish_event({'event': 'PLAN_ACCEPTED' if is_valid else 'PLAN_INVALID',
                             'phase': 'DYNAMIC' if self.dynamic_sent else 'INITIAL',
                             'task_order': order, 'expected_pending': sorted(expected),
                             'coverage': round(coverage, 3), 'dependency_ratio': round(edge_ratio, 3),
                             'route_efficiency_ratio': round(self.dynamic_route_ratio if self.dynamic_sent and self.dynamic_route_ratio is not None else (self.initial_route_ratio or 0.0), 3)})
         self.publish_score()
+        self.publish_visual_objective('PLAN_ACCEPTED' if is_valid else 'PLAN_INVALID')
         self.vlog('Validacao do plano: %s; razao de eficiencia=%s.' %
                   ('ACEITO' if is_valid else 'INVALIDO',
                    self.dynamic_route_ratio if self.dynamic_sent else self.initial_route_ratio))
@@ -407,6 +599,30 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'unsupported_task_type'})
             return
         self.completed.add(task_id)
+        # Retain the ARRIVED state only when the next task in the accepted order
+        # is at this same station; otherwise move the visual objective to the
+        # next planned station immediately.
+        next_planned = None
+        table = self.task_by_id()
+        for next_id in self.active_plan_order:
+            if next_id in self.completed or next_id not in table:
+                continue
+            candidate = table[next_id]
+            if set(candidate.get('depends_on', [])).issubset(self.completed):
+                next_planned = candidate
+                break
+        if not self.require_plan_submission:
+            if next_planned is None:
+                self.target_station = None
+                self.arrived = False
+            else:
+                same_station = next_planned['station'] == task['station']
+                self.target_station = next_planned['station']
+                if not same_station:
+                    self.arrived = False
+        elif not next_planned or next_planned['station'] != task['station']:
+            self.target_station = None
+            self.arrived = False
         self.vlog('Tarefa %s validada (%s) na estacao %s; total=%d/%d.' %
                   (task_id, task['type'], task['station'], len(self.completed),
                    len(self.initial_tasks) + (len(self.dynamic_tasks) if self.dynamic_sent else 0)))
@@ -414,21 +630,26 @@ class WarehouseEvaluator(Node):
                             'station': task['station'], 'item': task['item']})
         self.publish_mission('TASK_COMPLETED')
         self.publish_score()
+        self.publish_visual_objective('TASK_COMPLETED')
 
     def trigger_dynamic_event(self):
         self.vlog('Evento dinamico: bloqueio de PACK_A e atualizacao da missao.')
         self.dynamic_sent = True
         self.mission_version = 2
+        self.active_plan_order = []
         self.blocked_stations.add('PACK_A')
         if self.target_station == 'PACK_A':
             self.target_station = None
             self.arrived = False
+        if not self.require_plan_submission:
+            self.activate_automatic_plan('DYNAMIC', publish_event=True)
         self.publish_mission('DYNAMIC_UPDATE')
         self.publish_event({'event': 'DYNAMIC_CHANGE', 'blocked_station': 'PACK_A',
                             'rerouted_pending_tasks': {'T2': 'PACK_B', 'T4': 'PACK_B'},
                             'added_tasks': ['T6', 'T7'],
                             'message': 'PACK_A interditada; replaneje as entregas pendentes para PACK_B e inclua T6/T7.'})
         self.publish_score()
+        self.publish_visual_objective('DYNAMIC_CHANGE')
 
     def tick(self):
         self.log_robot_state_status()
@@ -442,20 +663,24 @@ class WarehouseEvaluator(Node):
                 self.vlog('Chegada confirmada em %s: pose=(%.3f, %.3f), distancia=%.3f m, tolerancia=%.3f m.' %
                           (self.target_station, self.robot_xy[0], self.robot_xy[1], dist, self.arrival_tolerance))
                 self.publish_event({'event': 'ARRIVED', 'station': self.target_station, 'distance_m': round(dist, 3)})
+                self.publish_visual_objective('ARRIVED')
         elapsed = self.elapsed()
-        if not self.dynamic_sent and elapsed >= self.dynamic_event_delay_sec:
+        if self.dynamic_event_enabled and not self.dynamic_sent and elapsed >= self.dynamic_event_delay_sec:
             self.trigger_dynamic_event()
         if elapsed >= self.max_time_sec:
             self.finish('TIME_LIMIT')
-        elif self.dynamic_sent and len(self.completed) == len(self.initial_tasks) + len(self.dynamic_tasks):
+        elif self.dynamic_event_enabled and self.dynamic_sent and len(self.completed) == len(self.initial_tasks) + len(self.dynamic_tasks):
             self.finish('COMPLETED')
+        elif not self.dynamic_event_enabled and len(self.completed) == len(self.initial_tasks):
+            self.finish('COMPLETED_INITIAL_MISSION')
 
     def calculate_score(self):
-        task_execution = 8.0 * len(self.completed) / 7.0
+        task_count_for_execution = len(self.initial_tasks) + (len(self.dynamic_tasks) if self.dynamic_event_enabled else 0)
+        task_execution = 8.0 * len(self.completed) / max(1, task_count_for_execution)
         planning = self.initial_plan_points if self.initial_plan_submitted else 0.0
         # 2 pontos para otimizacao do plano inicial e 3 para o plano refeito apos o evento.
         route_efficiency = 2.0 * (self.initial_route_ratio or 0.0) + 3.0 * (self.dynamic_route_ratio or 0.0)
-        dynamic_replanning = 6.0 if (self.dynamic_sent and self.dynamic_plan_valid and self.replan_acknowledged and not self.blocked_navigation_attempt) else 0.0
+        dynamic_replanning = 6.0 if (self.dynamic_event_enabled and self.dynamic_sent and self.dynamic_plan_valid and self.replan_acknowledged and not self.blocked_navigation_attempt) else 0.0
         time_efficiency = 3.0 * max(0.0, min(1.0, 1.0 - self.elapsed() / self.max_time_sec)) if self.max_time_sec > 0 else 0.0
         components = {
             'task_planning_and_dependency_validity': round(planning, 2),
@@ -465,11 +690,12 @@ class WarehouseEvaluator(Node):
             'time_efficiency': round(time_efficiency, 2),
         }
         total = sum(components.values())
+        maximum_score = 30.0 if self.dynamic_event_enabled else 21.0
         return {
             'challenge': '04', 'completed_tasks': sorted(self.completed),
             'pending_tasks': sorted(set(t['id'] for t in self.current_tasks()) - self.completed),
             'elapsed_sec': round(self.elapsed(), 2), 'components': components,
-            'total': round(min(30.0, total), 2), 'maximum': 30.0,
+            'total': round(min(maximum_score, total), 2), 'maximum': maximum_score,
             'initial_plan_valid': self.initial_plan_valid,
             'dynamic_plan_valid': self.dynamic_plan_valid,
             'replan_acknowledged': self.replan_acknowledged,
@@ -480,8 +706,8 @@ class WarehouseEvaluator(Node):
     def publish_score(self):
         self.last_score = self.calculate_score()
         self._publish_json(self.score_pub, self.last_score)
-        self.vlog('Pontuacao atual: %.2f/30 (componentes=%s).' %
-                  (self.last_score['total'], self.last_score['components']))
+        self.vlog('Pontuacao atual: %.2f/%.1f (componentes=%s).' %
+                  (self.last_score['total'], self.last_score.get('maximum', 30.0), self.last_score['components']))
 
     def finish(self, reason):
         if self.finished:
@@ -492,7 +718,9 @@ class WarehouseEvaluator(Node):
         self.last_score = score
         self._publish_json(self.score_pub, score)
         self.publish_event({'event': 'FINISHED', 'reason': reason, 'score': score})
-        self.get_logger().info('Prova 04 finalizada: %s - %.2f/30' % (reason, score['total']))
+        self.publish_visual_objective('FINISHED')
+        self.get_logger().info('Prova 04 finalizada: %s - %.2f/%.1f' %
+                               (reason, score['total'], score.get('maximum', 30.0)))
         self.vlog('Resumo final: tarefas=%s; componentes=%s.' % (score['completed_tasks'], score['components']))
 
 
