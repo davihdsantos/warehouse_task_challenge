@@ -2,13 +2,14 @@
 # Os argumentos passados ao ros2 launch podem sobrescrever estes valores.
 
 challenge:
-  robot_name: "student_robot"       # Nome exato do modelo no Gazebo
+  robot_name: "my_robot"       # Nome exato do modelo no Gazebo
   arrival_tolerance: 0.65            # Distancia para confirmar chegada (m)
   max_time_sec: 600.0                # Tempo total da prova (s)
-  verbose: false                     # Logs detalhados do avaliador
+  verbose: true                     # Logs detalhados do avaliador
+  color_logs: true                   # Cores por subsistema: avaliador/visual/obstaculos
   verbose_state_period_sec: 2.0      # Periodo dos logs de pose/estado (s)
   visual_debug: true                 # Habilita elementos visuais
-  require_plan_submission: true      # false: sequencia automatica do avaliador
+  require_plan_submission: false      # false: sequencia automatica do avaliador
 
 simulation:
   headless: false                    # true: inicia Gazebo sem janela
@@ -36,5 +37,5 @@ dynamic_obstacles:
 # Evento logistico automatico: bloqueio de PACK_A, redirecionamento e inclusao de T6/T7.
 # Defina enabled: false para manter somente a missao inicial de cinco tarefas.
 dynamic_event:
-  enabled: true
+  enabled: false
   delay_sec: 45.0

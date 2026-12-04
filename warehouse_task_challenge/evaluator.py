@@ -24,11 +24,13 @@ class WarehouseEvaluator(Node):
         self.declare_parameter('stations_file', '')
         self.declare_parameter('mission_file', '')
         self.declare_parameter('verbose', False)
+        self.declare_parameter('color_logs', True)
         self.declare_parameter('verbose_state_period_sec', 2.0)
         self.declare_parameter('visual_debug', True)
         self.declare_parameter('require_plan_submission', True)
         self.robot_name = str(self.get_parameter('robot_name').value)
         self.verbose = bool(self.get_parameter('verbose').value)
+        self.color_logs = bool(self.get_parameter('color_logs').value)
         self.visual_debug = bool(self.get_parameter('visual_debug').value)
         self.require_plan_submission = bool(self.get_parameter('require_plan_submission').value)
         self.verbose_state_period_sec = max(0.5, float(self.get_parameter('verbose_state_period_sec').value))
@@ -71,18 +73,36 @@ class WarehouseEvaluator(Node):
         self.publish_event({'event': 'READY', 'message': 'Aguardando /challenge04/start'})
         self.publish_score()
         self.publish_visual_objective('INITIALIZED')
-        self.get_logger().info('Prova 04: avaliador pronto. Robot model=%s' % self.robot_name)
-        self.get_logger().info('Submissao de plano: %s.' %
+        self.log_info('Prova 04: avaliador pronto. Robot model=%s' % self.robot_name)
+        self.log_info('Submissao de plano: %s.' %
                                ('OBRIGATORIA (planejamento da equipe)' if self.require_plan_submission else 'DESATIVADA (modo de analise do avaliador)'))
-        self.get_logger().info('Evento logistico automatico: %s.' %
+        self.log_info('Evento logistico automatico: %s.' %
                                ('ATIVADO' if self.dynamic_event_enabled else 'DESATIVADO (somente missao inicial)'))
-        self.get_logger().info('Modo verbose: %s (periodo de estado: %.1f s)' %
+        self.log_info('Modo verbose: %s (periodo de estado: %.1f s)' %
                                ('ATIVADO' if self.verbose else 'desativado', self.verbose_state_period_sec))
         self.vlog('Assinatura ativa em /gazebo/model_states; aguardando o modelo %r.' % self.robot_name)
 
+    def _tagged_message(self, message):
+        # Only formats the message. Each severity below calls rclpy at its own
+        # distinct source location; do not dispatch logger methods dynamically.
+        prefix = '\033[96m[AVALIADOR]\033[0m ' if self.color_logs else '[AVALIADOR] '
+        return prefix + str(message)
+
+    def log_info(self, message):
+        self.get_logger().info(self._tagged_message(message))
+
+    def log_warning(self, message):
+        self.get_logger().warning(self._tagged_message(message))
+
+    def log_error(self, message):
+        self.get_logger().error(self._tagged_message(message))
+
+    def log_debug(self, message):
+        self.get_logger().debug(self._tagged_message(message))
+
     def vlog(self, message):
         if self.verbose:
-            self.get_logger().info('[VERBOSE] ' + str(message))
+            self.log_info('[VERBOSE] ' + str(message))
 
     def log_robot_state_status(self, force=False):
         """Informa se o avaliador esta recebendo o estado e localizando o modelo do robo."""
@@ -95,25 +115,25 @@ class WarehouseEvaluator(Node):
         evaluator_state = 'FINALIZADO' if self.finished else ('EXECUTANDO' if self.started else 'AGUARDANDO_START')
         phase = 'DINAMICA' if self.dynamic_sent else 'INICIAL'
         task_total = len(self.initial_tasks) + (len(self.dynamic_tasks) if self.dynamic_sent else 0)
-        self.get_logger().info(
+        self.log_info(
             '[VERBOSE][EVALUATOR] estado=%s fase=%s tarefas=%d/%d alvo=%s chegada=%s tempo=%.1f/%.1f s.' %
             (evaluator_state, phase, len(self.completed), task_total,
              self.target_station or '-', 'sim' if self.arrived else 'nao',
              self.elapsed(), self.max_time_sec)
         )
         if self.last_model_states_rx is None:
-            self.get_logger().warning('[VERBOSE][ROBOT_STATE] AINDA NAO RECEBEU /gazebo/model_states. O avaliador NAO esta lendo a pose do robo.')
+            self.log_warning('[VERBOSE][ROBOT_STATE] AINDA NAO RECEBEU /gazebo/model_states. O avaliador NAO esta lendo a pose do robo.')
             return
         age = now - self.last_model_states_rx
         if age > max(1.0, 2.0 * self.verbose_state_period_sec):
-            self.get_logger().warning('[VERBOSE][ROBOT_STATE] /gazebo/model_states sem atualizacao ha %.1f s (mensagens=%d).' % (age, self.model_states_message_count))
+            self.log_warning('[VERBOSE][ROBOT_STATE] /gazebo/model_states sem atualizacao ha %.1f s (mensagens=%d).' % (age, self.model_states_message_count))
             return
         if not self.robot_model_seen or self.robot_xy is None:
             names = ', '.join(self.last_model_names[:8]) or '(lista vazia)'
             suffix = ' ...' if len(self.last_model_names) > 8 else ''
-            self.get_logger().warning('[VERBOSE][ROBOT_STATE] RECEBENDO ModelStates, mas robot_name=%r NAO foi encontrado. Modelos: %s%s' % (self.robot_name, names, suffix))
+            self.log_warning('[VERBOSE][ROBOT_STATE] RECEBENDO ModelStates, mas robot_name=%r NAO foi encontrado. Modelos: %s%s' % (self.robot_name, names, suffix))
             return
-        self.get_logger().info('[VERBOSE][ROBOT_STATE] OK: LENDO pose de %r: x=%.3f m, y=%.3f m | mensagens=%d, idade=%.2f s.' % (self.robot_name, self.robot_xy[0], self.robot_xy[1], self.model_states_message_count, age))
+        self.log_info('[VERBOSE][ROBOT_STATE] OK: LENDO pose de %r: x=%.3f m, y=%.3f m | mensagens=%d, idade=%.2f s.' % (self.robot_name, self.robot_xy[0], self.robot_xy[1], self.model_states_message_count, age))
 
     @staticmethod
     def _load_json(path):
@@ -278,7 +298,7 @@ class WarehouseEvaluator(Node):
                 response.success = False
                 response.message = ('Modelo %s ainda nao esta sendo lido em /gazebo/model_states. '
                                     'Confira robot_name, gazebo_ros_state e inicie/spawne o robo antes da prova.' % self.robot_name)
-                self.get_logger().warning('[START] Inicio recusado: pose do modelo %r indisponivel.' % self.robot_name)
+                self.log_warning('[START] Inicio recusado: pose do modelo %r indisponivel.' % self.robot_name)
                 self.log_robot_state_status(force=True)
                 return response
             self.started = True
@@ -362,7 +382,18 @@ class WarehouseEvaluator(Node):
         if action == 'navigate':
             self.handle_navigate(command)
         elif action == 'complete':
-            self.handle_complete(str(command.get('task_id', '')))
+            requested_task_id = str(command.get('task_id', '')).strip()
+            if requested_task_id.upper() in ('CURRENT', 'ACTIVE'):
+                active_task = self.current_objective_task()
+                if active_task is None:
+                    self.log_warning('Comando complete CURRENT recebido, mas nao existe tarefa ativa no objetivo atual.')
+                    self.publish_event({'event': 'TASK_REJECTED', 'task_id': requested_task_id,
+                                        'reason': 'no_current_objective'})
+                    return
+                self.vlog('Alias CURRENT resolvido para %s (%s em %s).' %
+                          (active_task['id'], active_task['type'], active_task['station']))
+                requested_task_id = active_task['id']
+            self.handle_complete(requested_task_id)
         elif action == 'submit_plan':
             self.handle_submit_plan(command.get('task_order', []))
         elif action == 'replan_ack':
@@ -572,13 +603,47 @@ class WarehouseEvaluator(Node):
             return 0.0
         return max(0.0, min(1.0, optimum / actual))
 
+    def current_objective_task(self):
+        """Return the pending task currently represented by target_station/plan."""
+        table = self.task_by_id()
+        for candidate_id in self.active_plan_order:
+            candidate = table.get(candidate_id)
+            if candidate is None or candidate_id in self.completed:
+                continue
+            if not set(candidate.get('depends_on', [])).issubset(self.completed):
+                continue
+            if self.target_station is None or candidate['station'] == self.target_station:
+                return candidate
+        if self.target_station is not None:
+            for candidate in self.current_tasks():
+                if candidate['id'] in self.completed or candidate['station'] != self.target_station:
+                    continue
+                if set(candidate.get('depends_on', [])).issubset(self.completed):
+                    return candidate
+        return None
+
     def handle_complete(self, task_id):
         table = self.task_by_id()
         if task_id not in table:
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'unknown_task'})
             return
         if task_id in self.completed:
-            self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'already_completed'})
+            expected = self.current_objective_task()
+            event = {
+                'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'already_completed',
+                'expected_task_id': expected['id'] if expected else None,
+                'expected_task_type': expected['type'] if expected else None,
+                'expected_station': expected['station'] if expected else self.target_station,
+                'current_target': self.target_station,
+            }
+            if expected:
+                self.log_warning(
+                    'COMANDO complete REJEITADO: %s ja foi concluida. Objetivo atual: %s (%s) em %s. '
+                    'Envie task_id=%s (ou CURRENT).' %
+                    (task_id, expected['id'], expected['type'], expected['station'], expected['id']))
+            else:
+                self.log_warning('COMANDO complete REJEITADO: tarefa %s ja foi concluida.' % task_id)
+            self.publish_event(event)
             return
         task = table[task_id]
         missing = [dep for dep in task['depends_on'] if dep not in self.completed]
@@ -586,7 +651,27 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'dependencies_not_completed', 'missing': missing})
             return
         if self.target_station != task['station'] or not self.arrived:
-            self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'robot_not_at_task_station', 'required_station': task['station'], 'current_target': self.target_station})
+            expected = self.current_objective_task()
+            reason = 'wrong_task_for_current_station' if self.target_station != task['station'] else 'robot_not_arrived'
+            detail = {
+                'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': reason,
+                'required_station': task['station'], 'current_target': self.target_station,
+                'expected_task_id': expected['id'] if expected else None,
+                'expected_task_type': expected['type'] if expected else None,
+                'expected_station': expected['station'] if expected else self.target_station,
+                'arrived': bool(self.arrived), 'robot_xy': list(self.robot_xy) if self.robot_xy else None,
+            }
+            if reason == 'wrong_task_for_current_station' and expected:
+                self.log_warning(
+                    'COMANDO complete REJEITADO: %s pertence a %s, mas o objetivo ativo e %s (%s) em %s. '
+                    'Envie task_id=%s (ou CURRENT).' %
+                    (task_id, task['station'], expected['id'], expected['type'], expected['station'], expected['id']))
+            else:
+                self.log_warning(
+                    'COMANDO complete REJEITADO: tarefa=%s requer %s; objetivo=%s; chegada_confirmada=%s. '
+                    'Aguarde ARRIVED em /challenge04/events.' %
+                    (task_id, task['station'], self.target_station, self.arrived))
+            self.publish_event(detail)
             return
         if task['type'] == 'PICK':
             self.carried_items.add(task['item'])
@@ -631,6 +716,12 @@ class WarehouseEvaluator(Node):
         self.publish_mission('TASK_COMPLETED')
         self.publish_score()
         self.publish_visual_objective('TASK_COMPLETED')
+        next_objective = self.current_objective_task()
+        if next_objective:
+            self.vlog('Objetivo atualizado apos %s: proxima tarefa=%s tipo=%s estacao=%s.' %
+                      (task_id, next_objective['id'], next_objective['type'], next_objective['station']))
+        else:
+            self.vlog('Tarefa %s concluida; nao ha outra tarefa liberada na sequencia atual.' % task_id)
 
     def trigger_dynamic_event(self):
         self.vlog('Evento dinamico: bloqueio de PACK_A e atualizacao da missao.')
@@ -719,7 +810,7 @@ class WarehouseEvaluator(Node):
         self._publish_json(self.score_pub, score)
         self.publish_event({'event': 'FINISHED', 'reason': reason, 'score': score})
         self.publish_visual_objective('FINISHED')
-        self.get_logger().info('Prova 04 finalizada: %s - %.2f/%.1f' %
+        self.log_info('Prova 04 finalizada: %s - %.2f/%.1f' %
                                (reason, score['total'], score.get('maximum', 30.0)))
         self.vlog('Resumo final: tarefas=%s; componentes=%s.' % (score['completed_tasks'], score['components']))
 

@@ -37,18 +37,19 @@ Os parâmetros padrão são carregados de `config/challenge.yaml`. O arquivo con
 
 As seções principais são:
 
-- `challenge`: `robot_name`, `arrival_tolerance`, `max_time_sec`, `verbose`, `verbose_state_period_sec`, `visual_debug` e `require_plan_submission`.
+- `challenge`: `robot_name`, `arrival_tolerance`, `max_time_sec`, `verbose`, `verbose_state_period_sec`, `color_logs`, `visual_debug` e `require_plan_submission`.
 - `simulation`: `headless`, `start_rviz` e `warehouse_world`.
 - `mission`: caminhos de `stations.json` e `mission.json`.
 - `visual`: placas das estações, círculo do objetivo ativo e dimensões/altura/segmentação do círculo.
 - `dynamic_obstacles`: habilitação, arquivo de configuração e serviço Gazebo.
 - `dynamic_event`: habilitação e atraso do evento logístico (bloqueio de PACK_A, redirecionamentos e tarefas T6/T7).
 
-É possível usar outro YAML com `config_file:=/caminho/para/meu_challenge.yaml`. Os argumentos de `ros2 launch` continuam disponíveis e, quando informados, sobrescrevem os valores do arquivo. Exemplos:
+É possível usar outro YAML com `config_file:=/caminho/para/meu_challenge.yaml`. Os argumentos de `ros2 launch` continuam disponíveis e, quando informados, sobrescrevem os valores do arquivo. `color_logs: true` usa ciano para `[AVALIADOR]`, magenta para `[DEBUG VISUAL]` e amarelo para `[OBSTACULOS]`; mensagens externas (Gazebo, Nav2 e nós das equipes) mantêm a identificação padrão do ROS. Para desligar cores: `color_logs: false`. Exemplos:
 
 ```bash
 ros2 launch warehouse_task_challenge arena.launch.py verbose:=true visual_debug:=true
 ros2 launch warehouse_task_challenge arena.launch.py require_plan_submission:=false enable_dynamic_obstacles:=false
+ros2 launch warehouse_task_challenge arena.launch.py verbose:=true color_logs:=false
 ```
 
 Os três obstáculos móveis são configurados em `config/dynamic_obstacles.json`; por padrão, movem-se a 0,31–0,38 m/s e iniciam com `/challenge04/start`. Eles são independentes do evento logístico: `dynamic_event.enabled: false` desativa a mudança aleatória da missão, mas não desativa os obstáculos móveis. Para desligar ambos, use também `dynamic_obstacles.enabled: false`.
@@ -201,10 +202,37 @@ ros2 topic pub --once /challenge04/commands std_msgs/msg/String \
 
 O protocolo **não possui ações separadas chamadas `pick`, `deliver` ou `inspect`**. A operação é determinada pelo tipo da tarefa no arquivo `config/mission.json`; o grupo usa `complete` com o `task_id` correspondente. O avaliador só aceita `complete` depois que: (1) a pose verdadeira do Gazebo está dentro da tolerância da estação; (2) a tarefa está liberada pelas dependências; e (3) no caso de `DELIVER`, o item foi previamente coletado.
 
+**Atenção: o ID da tarefa não é a posição dela na sequência.** Na missão inicial, `T1` é sempre `PICK SKU-A` em `RACK_A`, enquanto `T5` é `INSPECT` em `AUDIT`. No modo automático, uma sequência de referência comum é `T1 → T5 → T3 → T2 → T4`. Portanto, depois de concluir `T1` em `RACK_A`, ao chegar em `AUDIT` envie `task_id` `T5` — não `T1` novamente:
+
+```bash
+# Depois de o avaliador publicar ARRIVED em AUDIT:
+ros2 topic pub --once /challenge04/commands std_msgs/msg/String \
+  "{data: '{\"action\":\"complete\",\"task_id\":\"T5\"}'}"
+```
+
+No modo automático, também é possível usar `task_id: "CURRENT"`; o avaliador resolve esse alias para o ID real da tarefa ativa. Isso evita confundir a ordem da rota com os IDs permanentes da missão. Exemplo:
+
+```bash
+ros2 topic pub --once /challenge04/commands std_msgs/msg/String \
+  "{data: '{\"action\":\"complete\",\"task_id\":\"CURRENT\"}'}"
+```
+
+Se for enviado um ID que pertence a outra estação, o avaliador rejeita a operação e publica `expected_task_id`, `expected_station` e `reason` em `/challenge04/events`; com `verbose: true`, o terminal informa o ID e a estação esperados.
+
 ### Modo automático (sem submissão de plano)
 
 Com `require_plan_submission: false`, o avaliador gera uma ordem de referência no início. Consulte `/challenge04/get_task` ou `/challenge04/mission`; `automatic_reference_order` mostra a ordem escolhida. O marcador visual e `/challenge04/visual_objective` mostram o próximo `task_id`, tipo, estação e coordenadas. Não publique `submit_plan` nem `replan_ack` nesse modo. `navigate` continua opcional, mas, se publicado, `station` deve ser igual à estação indicada pelo objetivo automático atual. Após o robô chegar, use o mesmo comando `complete` acima com o ID da tarefa ativa.
 
+
+
+## Legenda de mensagens no terminal
+
+Com `verbose: true` e `color_logs: true`, as mensagens dos componentes deste pacote são identificadas por prefixo e cor:
+
+- **Ciano — `[AVALIADOR]`**: início/fim, pose verdadeira do robô, aceitação/rejeição de comandos, chegada, tarefas, dependências e pontuação.
+- **Magenta — `[DEBUG VISUAL]`**: atualização do objetivo visual, criação/remoção e confirmação de círculos/placas no Gazebo.
+- **Amarelo — `[OBSTACULOS]`**: ativação, pausa e movimentação dos obstáculos dinâmicos.
+- **Mensagens sem esses prefixos**: Gazebo, ROS 2, Nav2 ou nós externos/equipes. Os níveis INFO/WARN/ERROR continuam usando a cor padrão do ROS.
 
 ## 5. Missão logística
 
@@ -384,3 +412,44 @@ ros2 topic echo /gazebo/model_states --once
 Se o terminal indicar `ENTIDADE EXISTENTE REUTILIZADA`, o Gazebo já tinha criado o modelo e o nó adotou essa entidade, em vez de tentar criá-la novamente. A confirmação final do círculo continua sendo `CIRCULO CONFIRMADO em /gazebo/model_states`, com a posição observada e o erro em relação à estação.
 
 A revisão foi submetida a verificações estáticas de sintaxe Python, XML, YAML, JSON e construção do SDF. Não foi possível executar ROS 2 Humble, `colcon build` ou Gazebo 11 neste ambiente.
+
+
+## 13. Diagnóstico de conclusão no ponto AUDIT e logs coloridos (0.4.7)
+
+Na missão padrão, os IDs são fixos: `T1` é `PICK SKU-A` em `RACK_A`; `T5` é `INSPECT` em `AUDIT`. No modo automático, a sequência de referência normalmente inicia `T1 → T5`, pois a inspeção em `AUDIT` é o próximo objetivo após a coleta em `RACK_A`. Concluir `T1` novamente ao chegar em `AUDIT` não deve avançar a missão: `T1` já está concluída. Agora, quando uma tarefa concluída é reenviada, o avaliador informa no terminal e em `/challenge04/events` qual é o `expected_task_id` e a estação atual. Também foi adicionado o alias `CURRENT` para o comando `complete`, que resolve para o ID da tarefa ativa no objetivo atual.
+
+Exemplo após o robô chegar em `AUDIT` e o avaliador publicar `ARRIVED`:
+
+```bash
+ros2 topic pub --once /challenge04/commands std_msgs/msg/String \
+  "{data: '{\"action\":\"complete\",\"task_id\":\"T5\"}'}"
+# Alternativa no modo automático: task_id CURRENT
+ros2 topic pub --once /challenge04/commands std_msgs/msg/String \
+  "{data: '{\"action\":\"complete\",\"task_id\":\"CURRENT\"}'}"
+```
+
+A próxima estação só avança após o avaliador confirmar a conclusão da tarefa correspondente. A validação de pose verdadeira, tolerância de chegada, dependências e itens coletados permanece ativa.
+
+A opção `challenge.color_logs` (ou `color_logs:=false` no launch) controla as cores ANSI. Prefixos: ciano `[AVALIADOR]`, magenta `[DEBUG VISUAL]` e amarelo `[OBSTACULOS]`. Mensagens do Gazebo, ROS 2, Nav2 e nós das equipes permanecem com o formato padrão dos respectivos componentes.
+
+
+## Solução de problemas: erro de severidade do logger no ROS 2 Humble
+
+A versão 0.4.8 corrige o erro `ValueError: Logger severity cannot be changed between calls`. O rclpy associa a severidade ao local de chamada do logger. Por isso, cada método (`log_info`, `log_warning`, `log_error` e `log_debug`) agora chama diretamente o método de severidade correspondente, em vez de selecionar `info`/`warning` dinamicamente em uma única linha. A mesma correção foi aplicada ao `marker_spawner` e ao `dynamic_obstacle_manager`.
+
+Depois de atualizar, remova os artefatos antigos do pacote antes de compilar, para evitar executar código da versão anterior:
+
+```bash
+cd ~/robotica_ws
+rm -rf build/warehouse_task_challenge install/warehouse_task_challenge log
+colcon build --packages-select warehouse_task_challenge --symlink-install
+source install/setup.bash
+```
+
+Para conferir qual versão foi instalada:
+
+```bash
+ros2 pkg prefix warehouse_task_challenge
+grep -n "version=" src/warehouse_task_challenge/setup.py
+```
+

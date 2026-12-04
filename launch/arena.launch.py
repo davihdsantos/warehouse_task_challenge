@@ -66,6 +66,7 @@ def _prepare_and_launch(context, *args, **kwargs):
     dynamic_event_delay_sec = _override(context, 'dynamic_event_delay_sec', float(dynamic_event.get('delay_sec', challenge.get('dynamic_event_delay_sec', 45.0))), float)
     enable_dynamic_event = _override(context, 'enable_dynamic_event', bool(dynamic_event.get('enabled', True)), _as_bool)
     verbose = _override(context, 'verbose', bool(challenge.get('verbose', False)), _as_bool)
+    color_logs = _override(context, 'color_logs', bool(challenge.get('color_logs', True)), _as_bool)
     verbose_state_period_sec = _override(context, 'verbose_state_period_sec', float(challenge.get('verbose_state_period_sec', 2.0)), float)
     visual_debug = _override(context, 'visual_debug', bool(challenge.get('visual_debug', True)), _as_bool)
     require_plan_submission = _override(context, 'require_plan_submission', bool(challenge.get('require_plan_submission', True)), _as_bool)
@@ -141,6 +142,7 @@ def _prepare_and_launch(context, *args, **kwargs):
         'stations_file': stations_file,
         'mission_file': mission_file,
         'verbose': verbose,
+        'color_logs': color_logs,
         'verbose_state_period_sec': verbose_state_period_sec,
         'visual_debug': visual_debug,
         'require_plan_submission': require_plan_submission,
@@ -154,6 +156,7 @@ def _prepare_and_launch(context, *args, **kwargs):
         parameters=[{
             'stations_file': stations_file,
             'visual_debug': visual_debug,
+            'color_logs': color_logs,
             'show_station_signs': show_station_signs,
             'show_active_objective_circle': show_active_objective_circle,
             'circle_radius': circle_radius,
@@ -174,6 +177,7 @@ def _prepare_and_launch(context, *args, **kwargs):
             parameters=[{
                 'obstacles_file': obstacle_file,
                 'service_name': obstacle_service,
+                'color_logs': color_logs,
             }],
         )
         actions.append(TimerAction(period=6.0, actions=[obstacle_manager]))
@@ -199,6 +203,7 @@ def generate_launch_description():
         DeclareLaunchArgument('dynamic_event_delay_sec', default_value='', description='Sobrescreve dynamic_event.delay_sec do YAML'),
         DeclareLaunchArgument('enable_dynamic_event', default_value='', description='Ativa/desativa o evento logistico automatico configurado no YAML'),
         DeclareLaunchArgument('verbose', default_value='', description='Sobrescreve challenge.verbose do YAML'),
+        DeclareLaunchArgument('color_logs', default_value='', description='Habilita/desabilita cores e prefixos dos logs do pacote'),
         DeclareLaunchArgument('verbose_state_period_sec', default_value='', description='Sobrescreve challenge.verbose_state_period_sec do YAML'),
         DeclareLaunchArgument('visual_debug', default_value='', description='Sobrescreve challenge.visual_debug do YAML'),
         DeclareLaunchArgument('require_plan_submission', default_value='', description='Sobrescreve challenge.require_plan_submission do YAML'),

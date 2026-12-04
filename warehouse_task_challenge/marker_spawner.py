@@ -82,6 +82,7 @@ class MarkerSpawner(Node):
         super().__init__('challenge04_marker_spawner')
         self.declare_parameter('stations_file', '')
         self.declare_parameter('visual_debug', True)
+        self.declare_parameter('color_logs', True)
         self.declare_parameter('show_station_signs', True)
         self.declare_parameter('show_active_objective_circle', True)
         self.declare_parameter('circle_radius', 0.88)
@@ -96,6 +97,7 @@ class MarkerSpawner(Node):
         with open(path, 'r', encoding='utf-8') as f:
             self.stations = json.load(f)
         self.visual_debug = bool(self.get_parameter('visual_debug').value)
+        self.color_logs = bool(self.get_parameter('color_logs').value)
         self.show_station_signs = bool(self.get_parameter('show_station_signs').value)
         self.show_active_objective_circle = bool(self.get_parameter('show_active_objective_circle').value)
         self.circle_radius = max(0.25, float(self.get_parameter('circle_radius').value))
@@ -147,11 +149,29 @@ class MarkerSpawner(Node):
         self.timer = self.create_timer(1.0, self.publish_rviz_markers)
         # Non-blocking retry: keep desired visuals pending until Gazebo Factory is ready.
         self.spawn_retry_timer = self.create_timer(0.5, self.retry_visual_spawns)
-        self.get_logger().info(
+        self.log_info(
             'Debug visual: %s | placas de estacao: %s | circulo somente no objetivo ativo: %s' %
             ('ATIVADO' if self.visual_debug else 'desativado',
              'ATIVADAS' if self.show_station_signs else 'desativadas',
              'ATIVADO' if self.show_active_objective_circle else 'desativado'))
+
+    def _tagged_message(self, message):
+        # Keep formatting separate from logging: each severity must have its
+        # own rclpy call site to avoid Humble CallerId severity collisions.
+        prefix = '\033[95m[DEBUG VISUAL]\033[0m ' if self.color_logs else '[DEBUG VISUAL] '
+        return prefix + str(message)
+
+    def log_info(self, message):
+        self.get_logger().info(self._tagged_message(message))
+
+    def log_warning(self, message):
+        self.get_logger().warning(self._tagged_message(message))
+
+    def log_error(self, message):
+        self.get_logger().error(self._tagged_message(message))
+
+    def log_debug(self, message):
+        self.get_logger().debug(self._tagged_message(message))
 
     @staticmethod
     def rgba(kind):
@@ -195,7 +215,7 @@ class MarkerSpawner(Node):
         try:
             result = future.result()
             if not result.success:
-                self.get_logger().warning('Spawn do marcador %s recusado pelo Gazebo: %s' %
+                self.log_warning('Spawn do marcador %s recusado pelo Gazebo: %s' %
                                           (name, result.status_message))
             else:
                 self.spawned_station_markers.add(name)
@@ -203,9 +223,9 @@ class MarkerSpawner(Node):
                 station_name = name.replace('challenge04_marker_', '')
                 station_data = self.stations.get(station_name, {})
                 self.spawn_expected_poses[name] = (float(station_data.get('x', 0.0)), float(station_data.get('y', 0.0)), 0.0)
-                self.get_logger().info('Spawn aceito pelo Gazebo para marcador de estacao: %s' % name)
+                self.log_info('Spawn aceito pelo Gazebo para marcador de estacao: %s' % name)
         except Exception as exc:
-            self.get_logger().error('Falha no spawn do marcador %s: %s' % (name, exc))
+            self.log_error('Falha no spawn do marcador %s: %s' % (name, exc))
 
     def model_states_cb(self, msg):
         self.gazebo_model_names = set(msg.name)
@@ -226,24 +246,24 @@ class MarkerSpawner(Node):
                         expected = self.spawn_expected_poses.get(name)
                         if position is not None and expected is not None:
                             error = math.hypot(float(position.x) - expected[0], float(position.y) - expected[1])
-                            self.get_logger().info(
+                            self.log_info(
                                 'CIRCULO CONFIRMADO em /gazebo/model_states: %s | posicao Gazebo=(%.3f, %.3f, %.3f) | alvo=(%.3f, %.3f) | erro_xy=%.3f m.' %
                                 (name, position.x, position.y, position.z, expected[0], expected[1], error))
                             if error > 0.20:
-                                self.get_logger().error('CIRCULO existe no Gazebo, mas foi criado fora da estacao esperada (erro %.3f m).' % error)
+                                self.log_error('CIRCULO existe no Gazebo, mas foi criado fora da estacao esperada (erro %.3f m).' % error)
                         else:
-                            self.get_logger().info('CIRCULO CONFIRMADO em /gazebo/model_states: %s' % name)
+                            self.log_info('CIRCULO CONFIRMADO em /gazebo/model_states: %s' % name)
                     elif name.startswith('challenge04_objective_sign_'):
                         position = model_poses.get(name)
                         if position is not None:
-                            self.get_logger().info('PAINEL CONFIRMADO em /gazebo/model_states: %s | pos=(%.3f, %.3f, %.3f).' % (name, position.x, position.y, position.z))
+                            self.log_info('PAINEL CONFIRMADO em /gazebo/model_states: %s | pos=(%.3f, %.3f, %.3f).' % (name, position.x, position.y, position.z))
                         else:
-                            self.get_logger().info('PAINEL DO OBJETIVO CONFIRMADO em /gazebo/model_states: %s' % name)
+                            self.log_info('PAINEL DO OBJETIVO CONFIRMADO em /gazebo/model_states: %s' % name)
                     else:
-                        self.get_logger().debug('Modelo visual confirmado em /gazebo/model_states: %s' % name)
+                        self.log_debug('Modelo visual confirmado em /gazebo/model_states: %s' % name)
             elif now - self.spawn_accept_times[name] > 4.0 and name not in self.spawn_verification_reported:
                 self.spawn_verification_reported.add(name)
-                self.get_logger().error(
+                self.log_error(
                     'Gazebo respondeu spawn=true, mas %s ainda NAO aparece em /gazebo/model_states. '
                     'A entidade sera removida e o spawn tentado novamente.' % name)
                 if name == self.active_objective_model:
@@ -266,7 +286,7 @@ class MarkerSpawner(Node):
             now = self.get_clock().now().nanoseconds / 1e9
             if now - self.last_spawn_service_warning > 5.0:
                 self.last_spawn_service_warning = now
-                self.get_logger().warning(
+                self.log_warning(
                     'Aguardando /spawn_entity (gazebo_ros_factory). Marcadores visuais serao tentados novamente.')
             return
 
@@ -319,15 +339,15 @@ class MarkerSpawner(Node):
                     phrase in status_l for phrase in ('does not exist', 'not found', 'unknown entity')):
                 self.pending_deletes.discard(name)
                 self.delete_waiting_absence.add(name)
-                self.get_logger().debug('Delete processado para %s; aguardando confirmacao de ausencia em ModelStates.' % name)
+                self.log_debug('Delete processado para %s; aguardando confirmacao de ausencia em ModelStates.' % name)
                 if name not in self.gazebo_model_names:
                     self._finalize_deleted_entity(name)
             else:
                 self.delete_retry_after[name] = self.get_clock().now().nanoseconds / 1e9 + 0.75
-                self.get_logger().warning('Delete de %s nao confirmado: %s; nova tentativa sera feita.' % (name, status))
+                self.log_warning('Delete de %s nao confirmado: %s; nova tentativa sera feita.' % (name, status))
         except Exception as exc:
             self.delete_retry_after[name] = self.get_clock().now().nanoseconds / 1e9 + 0.75
-            self.get_logger().warning('Excecao ao remover %s: %s; nova tentativa sera feita.' % (name, exc))
+            self.log_warning('Excecao ao remover %s: %s; nova tentativa sera feita.' % (name, exc))
 
     def _finalize_deleted_entity(self, name):
         self.pending_deletes.discard(name)
@@ -464,7 +484,7 @@ class MarkerSpawner(Node):
             self.active_objective_sign = name
             self.active_objective_sign_generation = generation
         label = 'ENTIDADE EXISTENTE REUTILIZADA' if reused else 'Spawn ACEITO'
-        self.get_logger().info(
+        self.log_info(
             '%s no Gazebo: %s | tipo=%s | tarefa=%s | estacao=%s | pos=(%.2f, %.2f). '
             'Aguardando/confirmando /gazebo/model_states.' %
             (label, name, kind.upper(), payload.get('task_id'), payload.get('station'),
@@ -472,7 +492,7 @@ class MarkerSpawner(Node):
         if name in self.gazebo_model_names:
             # Leave verification unreported so model_states_cb emits the
             # same pose-confirmation log used for a normal successful spawn.
-            self.get_logger().debug('Modelo %s ja consta em /gazebo/model_states.' % name)
+            self.log_debug('Modelo %s ja consta em /gazebo/model_states.' % name)
 
     def spawn_objective_entity(self, generation, payload, kind):
         key = (generation, kind)
@@ -527,23 +547,23 @@ class MarkerSpawner(Node):
                 # Gazebo has the named entity already. Treat it as a successful
                 # idempotent spawn instead of retrying the same request forever.
                 self._register_objective_entity(generation, name, kind, payload, reused=True)
-                self.get_logger().warning(
+                self.log_warning(
                     'Gazebo informou que %s ja existe; a entidade foi reutilizada e nao sera criada novamente.' % name)
                 return
             self.objective_retry_after[key] = self.get_clock().now().nanoseconds / 1e9 + 1.0
-            self.get_logger().error(
+            self.log_error(
                 'Spawn do %s %s recusado pelo Gazebo: %s; nova tentativa em 1 s.' %
                 (kind, name, status))
         except Exception as exc:
             self.objective_retry_after[key] = self.get_clock().now().nanoseconds / 1e9 + 1.0
-            self.get_logger().error('Excecao no spawn do %s %s: %s; nova tentativa em 1 s.' %
+            self.log_error('Excecao no spawn do %s %s: %s; nova tentativa em 1 s.' %
                                     (kind, name, exc))
 
     def objective_cb(self, msg):
         try:
             payload = json.loads(msg.data)
         except Exception as exc:
-            self.get_logger().warning('Objetivo visual JSON invalido: %s' % exc)
+            self.log_warning('Objetivo visual JSON invalido: %s' % exc)
             return
         signature = json.dumps({k: payload.get(k) for k in
             ('visible', 'mode', 'status', 'task_id', 'task_type', 'item', 'station',
@@ -566,11 +586,11 @@ class MarkerSpawner(Node):
         if old_sign:
             self.delete_entity(old_sign)
         if payload.get('visible', False):
-            self.get_logger().info('Novo objetivo visual: tarefa=%s tipo=%s estacao=%s (%.2f, %.2f).' %
+            self.log_info('Novo objetivo visual: tarefa=%s tipo=%s estacao=%s (%.2f, %.2f).' %
                 (payload.get('task_id'), payload.get('mode'), payload.get('station'),
                  float(payload.get('x', 0.0)), float(payload.get('y', 0.0))))
         else:
-            self.get_logger().info('Objetivo visual oculto: status=%s.' % payload.get('status'))
+            self.log_info('Objetivo visual oculto: status=%s.' % payload.get('status'))
 
     def event_cb(self, msg):
         try:
