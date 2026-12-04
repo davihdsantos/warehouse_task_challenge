@@ -9,6 +9,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def _prepare_and_launch(context, *args, **kwargs):
@@ -63,6 +64,8 @@ def _prepare_and_launch(context, *args, **kwargs):
             'dynamic_event_delay_sec': LaunchConfiguration('dynamic_event_delay_sec'),
             'stations_file': os.path.join(config_dir, 'stations.json'),
             'mission_file': os.path.join(config_dir, 'mission.json'),
+            'verbose': ParameterValue(LaunchConfiguration('verbose'), value_type=bool),
+            'verbose_state_period_sec': ParameterValue(LaunchConfiguration('verbose_state_period_sec'), value_type=float),
         }],
     )
     marker_spawner = Node(
@@ -93,9 +96,11 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_name', default_value='student_robot', description='Nome exato do modelo no Gazebo'),
         DeclareLaunchArgument('warehouse_world', default_value=default_world, description='Caminho do SDF do warehouse'),
         DeclareLaunchArgument('headless', default_value='False'),
-        DeclareLaunchArgument('start_rviz', default_value='False'),
+        DeclareLaunchArgument('start_rviz', default_value='True'),
         DeclareLaunchArgument('arrival_tolerance', default_value='0.65'),
         DeclareLaunchArgument('max_time_sec', default_value='600.0'),
         DeclareLaunchArgument('dynamic_event_delay_sec', default_value='45.0'),
+        DeclareLaunchArgument('verbose', default_value='false', description='Ativa logs detalhados do avaliador no terminal'),
+        DeclareLaunchArgument('verbose_state_period_sec', default_value='2.0', description='Periodo em segundos dos logs de leitura da pose do robo'),
         OpaqueFunction(function=_prepare_and_launch),
     ])

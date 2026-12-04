@@ -22,7 +22,17 @@ class WarehouseEvaluator(Node):
         self.declare_parameter('dynamic_event_delay_sec', 45.0)
         self.declare_parameter('stations_file', '')
         self.declare_parameter('mission_file', '')
+        self.declare_parameter('verbose', False)
+        self.declare_parameter('verbose_state_period_sec', 2.0)
         self.robot_name = str(self.get_parameter('robot_name').value)
+        self.verbose = bool(self.get_parameter('verbose').value)
+        self.verbose_state_period_sec = max(0.5, float(self.get_parameter('verbose_state_period_sec').value))
+        # Telemetria de /gazebo/model_states para diagnostico.
+        self.model_states_message_count = 0
+        self.last_model_states_rx = None
+        self.robot_model_seen = False
+        self.last_verbose_state_log = 0.0
+        self.last_model_names = []
         self.arrival_tolerance = float(self.get_parameter('arrival_tolerance').value)
         self.max_time_sec = float(self.get_parameter('max_time_sec').value)
         self.dynamic_event_delay_sec = float(self.get_parameter('dynamic_event_delay_sec').value)
@@ -52,6 +62,44 @@ class WarehouseEvaluator(Node):
         self.publish_event({'event': 'READY', 'message': 'Aguardando /challenge04/start'})
         self.publish_score()
         self.get_logger().info('Prova 04: avaliador pronto. Robot model=%s' % self.robot_name)
+        self.get_logger().info('Modo verbose: %s (periodo de estado: %.1f s)' %
+                               ('ATIVADO' if self.verbose else 'desativado', self.verbose_state_period_sec))
+        self.vlog('Assinatura ativa em /gazebo/model_states; aguardando o modelo %r.' % self.robot_name)
+
+    def vlog(self, message):
+        if self.verbose:
+            self.get_logger().info('[VERBOSE] ' + str(message))
+
+    def log_robot_state_status(self, force=False):
+        """Informa se o avaliador esta recebendo o estado e localizando o modelo do robo."""
+        if not self.verbose:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_verbose_state_log < self.verbose_state_period_sec:
+            return
+        self.last_verbose_state_log = now
+        evaluator_state = 'FINALIZADO' if self.finished else ('EXECUTANDO' if self.started else 'AGUARDANDO_START')
+        phase = 'DINAMICA' if self.dynamic_sent else 'INICIAL'
+        task_total = len(self.initial_tasks) + (len(self.dynamic_tasks) if self.dynamic_sent else 0)
+        self.get_logger().info(
+            '[VERBOSE][EVALUATOR] estado=%s fase=%s tarefas=%d/%d alvo=%s chegada=%s tempo=%.1f/%.1f s.' %
+            (evaluator_state, phase, len(self.completed), task_total,
+             self.target_station or '-', 'sim' if self.arrived else 'nao',
+             self.elapsed(), self.max_time_sec)
+        )
+        if self.last_model_states_rx is None:
+            self.get_logger().warning('[VERBOSE][ROBOT_STATE] AINDA NAO RECEBEU /gazebo/model_states. O avaliador NAO esta lendo a pose do robo.')
+            return
+        age = now - self.last_model_states_rx
+        if age > max(1.0, 2.0 * self.verbose_state_period_sec):
+            self.get_logger().warning('[VERBOSE][ROBOT_STATE] /gazebo/model_states sem atualizacao ha %.1f s (mensagens=%d).' % (age, self.model_states_message_count))
+            return
+        if not self.robot_model_seen or self.robot_xy is None:
+            names = ', '.join(self.last_model_names[:8]) or '(lista vazia)'
+            suffix = ' ...' if len(self.last_model_names) > 8 else ''
+            self.get_logger().warning('[VERBOSE][ROBOT_STATE] RECEBENDO ModelStates, mas robot_name=%r NAO foi encontrado. Modelos: %s%s' % (self.robot_name, names, suffix))
+            return
+        self.get_logger().info('[VERBOSE][ROBOT_STATE] OK: LENDO pose de %r: x=%.3f m, y=%.3f m | mensagens=%d, idade=%.2f s.' % (self.robot_name, self.robot_xy[0], self.robot_xy[1], self.model_states_message_count, age))
 
     @staticmethod
     def _load_json(path):
@@ -64,7 +112,8 @@ class WarehouseEvaluator(Node):
         self.started = False
         self.finished = False
         self.start_time = None
-        self.robot_xy = None
+        if not hasattr(self, 'robot_xy'):
+            self.robot_xy = None
         self.target_station = None
         self.arrived = False
         self.completed = set()
@@ -131,35 +180,43 @@ class WarehouseEvaluator(Node):
         self._publish_json(self.mission_pub, payload)
 
     def start_cb(self, request, response):
+        self.vlog('Servico /challenge04/start solicitado.')
         if self.finished:
             response.success = False
             response.message = 'A prova ja foi finalizada. Chame /challenge04/reset.'
             return response
         if not self.started:
-            if self.robot_xy is None:
+            if self.robot_xy is None or not self.robot_model_seen:
                 response.success = False
-                response.message = ('Modelo %s ainda nao foi encontrado em /gazebo/model_states. '
-                                    'Confira robot_name e inicie/spawne o robo antes da prova.' % self.robot_name)
+                response.message = ('Modelo %s ainda nao esta sendo lido em /gazebo/model_states. '
+                                    'Confira robot_name, gazebo_ros_state e inicie/spawne o robo antes da prova.' % self.robot_name)
+                self.get_logger().warning('[START] Inicio recusado: pose do modelo %r indisponivel.' % self.robot_name)
+                self.log_robot_state_status(force=True)
                 return response
             self.started = True
             self.start_time = time.monotonic()
             self.publish_event({'event': 'STARTED', 'time_limit_sec': self.max_time_sec,
                                 'dynamic_event_delay_sec': self.dynamic_event_delay_sec})
             self.publish_score()
+            self.vlog('Cronometro iniciado; pose inicial=(%.3f, %.3f).' % self.robot_xy)
         response.success = True
         response.message = 'Prova 04 iniciada; cronometro iniciado agora.'
         return response
 
     def reset_cb(self, request, response):
+        self.vlog('Servico /challenge04/reset solicitado.')
         self._reset_state()
         self.publish_mission('RESET')
         self.publish_event({'event': 'RESET'})
         self.publish_score()
         response.success = True
         response.message = 'Avaliador reiniciado. Chame /challenge04/start para iniciar o cronometro.'
+        self.vlog('Estado da prova reiniciado; aguardando /challenge04/start.')
+        self.log_robot_state_status(force=True)
         return response
 
     def get_task_cb(self, request, response):
+        self.vlog('Consulta /challenge04/get_task; tarefas concluidas=%s.' % sorted(self.completed))
         # A resposta inclui todas as tarefas pendentes e, separadamente, as que ja
         # estao liberadas pelas dependencias. A escolha de sequencia continua com a equipe.
         payload = self.mission_payload()
@@ -169,25 +226,33 @@ class WarehouseEvaluator(Node):
         return response
 
     def get_mission_cb(self, request, response):
+        self.vlog('Consulta /challenge04/get_mission; versao=%d.' % self.mission_version)
         response.success = True
         response.message = json.dumps(self.mission_payload(), ensure_ascii=False)
         return response
 
     def get_score_cb(self, request, response):
+        self.vlog('Consulta /challenge04/get_score.')
         self.publish_score()
         response.success = True
         response.message = json.dumps(self.calculate_score(), ensure_ascii=False)
         return response
 
     def model_states_cb(self, msg):
+        self.model_states_message_count += 1
+        self.last_model_states_rx = time.monotonic()
+        self.last_model_names = list(msg.name)
         try:
             index = msg.name.index(self.robot_name)
             pose = msg.pose[index].position
             self.robot_xy = (float(pose.x), float(pose.y))
+            self.robot_model_seen = True
         except (ValueError, IndexError):
             self.robot_xy = None
+            self.robot_model_seen = False
 
     def command_cb(self, msg):
+        self.vlog('Comando recebido em /challenge04/commands: %s' % msg.data)
         try:
             command = json.loads(msg.data)
         except Exception as exc:
@@ -214,6 +279,7 @@ class WarehouseEvaluator(Node):
 
     def handle_navigate(self, command):
         station = str(command.get('station', ''))
+        self.vlog('Pedido de navegacao para %s; pose atual=%s.' % (station, self.robot_xy))
         if station not in self.stations:
             self.publish_event({'event': 'NAVIGATION_REJECTED', 'reason': 'unknown_station', 'station': station})
             return
@@ -228,6 +294,7 @@ class WarehouseEvaluator(Node):
                             'x': self.stations[station]['x'], 'y': self.stations[station]['y']})
 
     def handle_submit_plan(self, task_order):
+        self.vlog('Plano recebido (%s): %s.' % ('dinamico' if self.dynamic_sent else 'inicial', task_order))
         if not isinstance(task_order, list) or not all(isinstance(x, str) for x in task_order):
             self.publish_event({'event': 'PLAN_REJECTED', 'reason': 'task_order_must_be_string_list'})
             return
@@ -267,6 +334,9 @@ class WarehouseEvaluator(Node):
                             'coverage': round(coverage, 3), 'dependency_ratio': round(edge_ratio, 3),
                             'route_efficiency_ratio': round(self.dynamic_route_ratio if self.dynamic_sent and self.dynamic_route_ratio is not None else (self.initial_route_ratio or 0.0), 3)})
         self.publish_score()
+        self.vlog('Validacao do plano: %s; razao de eficiencia=%s.' %
+                  ('ACEITO' if is_valid else 'INVALIDO',
+                   self.dynamic_route_ratio if self.dynamic_sent else self.initial_route_ratio))
 
     def route_ratio(self, order, tasks):
         """Ratio optimal/realized route length for a topologically valid task order."""
@@ -337,12 +407,16 @@ class WarehouseEvaluator(Node):
             self.publish_event({'event': 'TASK_REJECTED', 'task_id': task_id, 'reason': 'unsupported_task_type'})
             return
         self.completed.add(task_id)
+        self.vlog('Tarefa %s validada (%s) na estacao %s; total=%d/%d.' %
+                  (task_id, task['type'], task['station'], len(self.completed),
+                   len(self.initial_tasks) + (len(self.dynamic_tasks) if self.dynamic_sent else 0)))
         self.publish_event({'event': 'TASK_COMPLETED', 'task_id': task_id, 'type': task['type'],
                             'station': task['station'], 'item': task['item']})
         self.publish_mission('TASK_COMPLETED')
         self.publish_score()
 
     def trigger_dynamic_event(self):
+        self.vlog('Evento dinamico: bloqueio de PACK_A e atualizacao da missao.')
         self.dynamic_sent = True
         self.mission_version = 2
         self.blocked_stations.add('PACK_A')
@@ -357,6 +431,7 @@ class WarehouseEvaluator(Node):
         self.publish_score()
 
     def tick(self):
+        self.log_robot_state_status()
         if not self.started or self.finished:
             return
         if self.robot_xy is not None and self.target_station and not self.arrived:
@@ -364,6 +439,8 @@ class WarehouseEvaluator(Node):
             dist = math.hypot(self.robot_xy[0] - station['x'], self.robot_xy[1] - station['y'])
             if dist <= self.arrival_tolerance:
                 self.arrived = True
+                self.vlog('Chegada confirmada em %s: pose=(%.3f, %.3f), distancia=%.3f m, tolerancia=%.3f m.' %
+                          (self.target_station, self.robot_xy[0], self.robot_xy[1], dist, self.arrival_tolerance))
                 self.publish_event({'event': 'ARRIVED', 'station': self.target_station, 'distance_m': round(dist, 3)})
         elapsed = self.elapsed()
         if not self.dynamic_sent and elapsed >= self.dynamic_event_delay_sec:
@@ -403,6 +480,8 @@ class WarehouseEvaluator(Node):
     def publish_score(self):
         self.last_score = self.calculate_score()
         self._publish_json(self.score_pub, self.last_score)
+        self.vlog('Pontuacao atual: %.2f/30 (componentes=%s).' %
+                  (self.last_score['total'], self.last_score['components']))
 
     def finish(self, reason):
         if self.finished:
@@ -414,6 +493,7 @@ class WarehouseEvaluator(Node):
         self._publish_json(self.score_pub, score)
         self.publish_event({'event': 'FINISHED', 'reason': reason, 'score': score})
         self.get_logger().info('Prova 04 finalizada: %s - %.2f/30' % (reason, score['total']))
+        self.vlog('Resumo final: tarefas=%s; componentes=%s.' % (score['completed_tasks'], score['components']))
 
 
 def main(args=None):

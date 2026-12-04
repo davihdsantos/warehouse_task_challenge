@@ -1,6 +1,6 @@
-# warehouse_task_challenge - Planejamento de tarefas no AWS RoboMaker Small Warehouse
+# Prova 04 — Planejamento de tarefas no AWS RoboMaker Small Warehouse
 
-Pacote ROS 2 Humble / Gazebo Classic 11 (`ament_python`) que usa o mundo original `aws_robomaker_small_warehouse_world` e acrescenta avaliador, missão logística, serviços, sinalização no Gazebo/RViz e três obstáculos móveis com colisão física, perceptíveis por LiDAR 2D.
+Pacote ROS 2 Humble / Gazebo Classic 11 (`ament_python`) que usa o mundo original `aws_robomaker_small_warehouse_world` e acrescenta avaliador, missão logística, serviços, sinalização no Gazebo/RViz e três obstáculos móveis com colisão física, perceptíveis por LiDAR 2D. Os critérios e pesos da pontuação permanecem exatamente os mesmos.
 
 ## 1. Dependências e instalação
 
@@ -10,7 +10,8 @@ O mundo é uma dependência externa. Recomenda-se compilar a branch `ros2` a par
 mkdir -p ~/ros2_ws/src
 cd ~/ros2_ws/src
 git clone --depth 1 --branch ros2 https://github.com/aws-robotics/aws-robomaker-small-warehouse-world.git
-git clone https://github.com/davihdsantos/warehouse_task_challenge
+# Extraia este ZIP em ~/ros2_ws/src/ (ele cria warehouse_task_challenge/)
+unzip warehouse_task_challenge_aws_warehouse_humble_gazebo11.zip -d .
 cd ~/ros2_ws
 rosdep install --from-paths src --ignore-src -r -y
 colcon build --packages-up-to warehouse_task_challenge
@@ -23,6 +24,13 @@ source install/setup.bash
 ros2 launch warehouse_task_challenge arena.launch.py robot_name:=student_robot
 ```
 
+Para habilitar o diagnóstico detalhado do avaliador no terminal principal:
+
+```bash
+ros2 launch warehouse_task_challenge arena.launch.py \
+    robot_name:=student_robot verbose:=true verbose_state_period_sec:=2.0
+```
+
 Argumentos opcionais:
 
 - `robot_name`: nome exato do modelo no Gazebo (não é namespace ROS), padrão `student_robot`.
@@ -31,6 +39,8 @@ Argumentos opcionais:
 - `arrival_tolerance:=0.65`: distância máxima, em metros, para validar chegada.
 - `dynamic_event_delay_sec:=45.0`: atraso até a mudança dinâmica.
 - `max_time_sec:=600.0`: tempo máximo contado a partir do serviço start.
+- `verbose:=true`: ativa mensagens detalhadas do avaliador no terminal (`false` por padrão).
+- `verbose_state_period_sec:=2.0`: intervalo, em segundos, entre resumos do estado da prova e da leitura do robô (mínimo efetivo de 0,5 s).
 - Os três obstáculos móveis são configurados em `config/dynamic_obstacles.json`; por padrão, movem-se a 0,31–0,38 m/s e iniciam com `/challenge04/start`.
 - `warehouse_world:=/caminho/para/small_warehouse.world`: permite apontar para outro SDF compatível.
 
@@ -162,6 +172,26 @@ O avaliador registra operações logicamente. Ele não move caixas/paletes físi
 
 ## 8. Diagnóstico
 
+### Modo verbose do avaliador
+
+Com `verbose:=true`, o nó `challenge04_evaluator` escreve diretamente no terminal (`output='screen'`) um resumo periódico do estado interno: aguardando início, executando ou finalizado; fase inicial/dinâmica; quantidade de tarefas concluídas; estação-alvo; confirmação de chegada; e tempo decorrido.
+
+O bloco `[VERBOSE][ROBOT_STATE]` informa explicitamente se o avaliador está lendo a pose verdadeira do modelo em `/gazebo/model_states`:
+
+- `OK: LENDO pose de 'student_robot'`: tópico atualizado e modelo encontrado; mostra `x`, `y`, quantidade de mensagens e idade da última amostra.
+- `AINDA NAO RECEBEU /gazebo/model_states`: nenhuma mensagem chegou ao avaliador. Verifique o plugin `libgazebo_ros_state.so`, o nome do tópico e o namespace publicado.
+- `RECEBENDO ModelStates, mas robot_name=... NAO foi encontrado`: o tópico funciona, mas o modelo configurado em `robot_name` não aparece na lista `msg.name`. Use o nome do modelo no Gazebo, não o namespace ROS.
+- `/gazebo/model_states sem atualizacao`: as mensagens pararam ou estão chegando com atraso.
+
+Exemplo de leitura normal:
+
+```text
+[VERBOSE][EVALUATOR] estado=EXECUTANDO fase=INICIAL tarefas=1/5 alvo=RACK_B chegada=nao tempo=18.0/600.0 s.
+[VERBOSE][ROBOT_STATE] OK: LENDO pose de 'student_robot': x=-1.245 m, y=0.870 m | mensagens=542, idade=0.03 s.
+```
+
+O status da leitura é atualizado periodicamente mesmo antes de `/challenge04/start`, o que permite validar o fluxo de estado antes de iniciar a contagem da prova. O verbose não altera decisões, critérios nem pesos de pontuação.
+
 ```bash
 ros2 topic echo /challenge04/events
 ros2 topic echo /challenge04/score
@@ -171,3 +201,7 @@ ros2 service list | grep challenge04
 ```
 
 Se `/gazebo/model_states` não existir, confirme que `libgazebo_ros_state.so` está instalado no `gazebo_ros_pkgs`. Se os discos do Gazebo não aparecerem, confirme `/spawn_entity` e o carregamento de `libgazebo_ros_factory.so`. O nó do avaliador usa `robot_name` igual ao nome do modelo no Gazebo, não o namespace ROS.
+
+## 9. Verificação desta entrega
+
+Foram verificadas localmente a sintaxe dos arquivos Python e launch, a estrutura XML de `package.xml` e do SDF dos obstáculos, e a estrutura JSON das configurações. O avaliador recebeu apenas instrumentação de logs; as funções e os pesos de pontuação não foram modificados. Não foi possível executar `colcon build` nem abrir Gazebo Classic neste ambiente; valide o fluxo de `/gazebo/model_states` no ROS 2 Humble antes da prova.
