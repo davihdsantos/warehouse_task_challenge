@@ -188,10 +188,14 @@ class MarkerSpawner(Node):
         r, g, b, a = color
         board_color = (0.95, 0.08, 0.05, 1.0) if blocked else (r, g, b, 1.0)
         br, bg, bb, ba = board_color
+        # The blocked sign is slightly larger so it fully encloses the regular
+        # station sign: no coincident faces (z-fighting) even while the regular
+        # sign is still waiting for its delete in the Gazebo factory queue.
+        sx, sy, sz = (0.78, 0.16, 0.44) if blocked else (0.72, 0.10, 0.38)
         return f'''<?xml version="1.0"?>
 <sdf version="1.6"><model name="{name}"><static>true</static><link name="link">
  <visual name="post"><pose>0 0 0.42 0 0 0</pose><geometry><cylinder><radius>0.035</radius><length>0.80</length></cylinder></geometry><material><ambient>0.12 0.12 0.12 1</ambient><diffuse>0.12 0.12 0.12 1</diffuse></material></visual>
- <visual name="sign"><pose>0 0 0.78 0 0 0</pose><geometry><box><size>0.72 0.10 0.38</size></box></geometry><material><ambient>{br} {bg} {bb} {ba}</ambient><diffuse>{br} {bg} {bb} {ba}</diffuse></material></visual>
+ <visual name="sign"><pose>0 0 0.78 0 0 0</pose><geometry><box><size>{sx} {sy} {sz}</size></box></geometry><material><ambient>{br} {bg} {bb} {ba}</ambient><diffuse>{br} {bg} {bb} {ba}</diffuse></material></visual>
 </link></model></sdf>'''
 
     def spawn_entity(self, name, x, y, kind, blocked=False):
@@ -239,6 +243,7 @@ class MarkerSpawner(Node):
         for deleted_name in list(self.delete_waiting_absence):
             if deleted_name not in self.gazebo_model_names:
                 self._finalize_deleted_entity(deleted_name)
+        self._remove_replaced_station_signs()
         model_poses = {name: msg.pose[idx].position for idx, name in enumerate(msg.name) if idx < len(msg.pose)}
         self.last_model_states_rx = self.get_clock().now().nanoseconds / 1e9
         now = self.get_clock().now().nanoseconds / 1e9
@@ -282,6 +287,24 @@ class MarkerSpawner(Node):
                     self.objective_retry_after[(self.objective_generation, 'sign')] = now + 1.5
                     self.delete_entity(name)
 
+    def _remove_replaced_station_signs(self):
+        """Keep only one sign per station: red while blocked, regular otherwise.
+
+        Covers a station sign whose spawn was still in flight when the station
+        got blocked (its delete may have arrived before the model existed).
+        """
+        if not self.visual_debug:
+            return
+        stale = {'challenge04_marker_' + station for station in self.blocked}
+        stale.update(name for name in self.gazebo_model_names
+                     if name.startswith('challenge04_blocked_')
+                     and name[len('challenge04_blocked_'):] not in self.blocked)
+        for name in stale:
+            if (name in self.gazebo_model_names and name not in self.pending_deletes
+                    and name not in self.delete_inflight
+                    and name not in self.delete_waiting_absence):
+                self.delete_entity(name)
+
     def mission_cb(self, msg):
         try:
             payload = json.loads(msg.data)
@@ -300,7 +323,7 @@ class MarkerSpawner(Node):
                 # Remove old static station signs; the retry timer will respawn
                 # them at the coordinates published by the evaluator.
                 for name in list(self.spawned_station_markers):
-                    if name.startswith('challenge04_marker_'):
+                    if name.startswith(('challenge04_marker_', 'challenge04_blocked_')):
                         self.delete_entity(name)
                 self.log_info('Coordenadas das estacoes atualizadas a partir de /challenge04/mission (%s).' %
                               payload.get('scenario', {}).get('mode', 'STATIC'))
@@ -322,8 +345,14 @@ class MarkerSpawner(Node):
 
         if self.show_station_signs and self.mission_received:
             for station, data in self.stations.items():
-                self.spawn_entity('challenge04_marker_' + station,
-                                  data['x'], data['y'], data['kind'])
+                if station in self.blocked:
+                    # The red sign replaces the station sign; both share the
+                    # same geometry and pose and would z-fight if kept together.
+                    self.spawn_entity('challenge04_blocked_' + station,
+                                      data['x'], data['y'], 'blocked', True)
+                else:
+                    self.spawn_entity('challenge04_marker_' + station,
+                                      data['x'], data['y'], data['kind'])
 
         payload = self.objective_payload or {}
         if not payload.get('visible', False):
@@ -631,11 +660,15 @@ class MarkerSpawner(Node):
             station = event.get('blocked_station', 'PACK_A')
             self.blocked.add(station)
             if self.visual_debug and self.show_station_signs and station in self.stations:
+                # Swap the station sign for the red one instead of overlapping
+                # two coincident boxes (z-fighting hid the red sign).
+                self.delete_entity('challenge04_marker_' + station)
                 data = self.stations[station]
                 self.spawn_entity('challenge04_blocked_' + station, data['x'], data['y'], 'blocked', True)
         elif event.get('event') == 'RESET':
             for station in list(self.blocked):
                 self.delete_entity('challenge04_blocked_' + station)
+            # retry_visual_spawns recreates the regular station signs.
             self.blocked.clear()
 
     def publish_rviz_markers(self):
